@@ -1,6 +1,6 @@
 import { getDefaultLlamaCpp } from "./llm.js";
 import { randomUUID } from "node:crypto";
-import { chunkDocumentAsync, getStoredChunkSpans, normalizeCjkForFTS, type Store, type HybridQueryOptions, type HybridQueryResult } from "./store.js";
+import { chunkDocumentAsync, getStoredChunkSpans, normalizeCjkForFTS, searchRankedFTS, type Store, type HybridQueryOptions, type HybridQueryResult } from "./store.js";
 import {
   judgeQueryExcerpt,
   MAX_QUERY_EXCERPT_CHARS,
@@ -89,21 +89,8 @@ export async function discoverCandidates(store: Store, options: CandidateDiscove
       ? queryTerms(options.query).map(term => `"${normalizeCjkForFTS(term).trim()}"`).join(" OR ") : expression;
     if (!terms) return [];
     const collections = typeof options.collection === "string" ? [options.collection] : options.collection;
-    const scope = JSON.stringify(options.allowedPaths ?? {});
     const marker = `qmd-match-${randomUUID()}`;
-    const rows = store.db.prepare(`SELECT d.collection, d.path, d.hash, d.title, d.modified_at, c.doc,
-        bm25(documents_fts, 1.5, 4.0, 1.0) AS rank, highlight(documents_fts, 2, ?, ?) AS highlighted
-      FROM documents_fts JOIN documents d ON d.id = documents_fts.rowid
-        JOIN content c ON c.hash = d.hash
-      WHERE documents_fts MATCH ? AND d.active = 1
-        AND (? IS NULL OR d.collection IN (SELECT value FROM json_each(?)))
-        AND (NOT EXISTS (SELECT 1 FROM json_each(?) scope WHERE scope.key = d.collection)
-          OR EXISTS (SELECT 1 FROM json_each(?) scope, json_each(scope.value) paths
-            WHERE scope.key = d.collection AND paths.value = d.path))
-      ORDER BY rank, d.collection, d.path LIMIT ?`).all<{
-        collection: string; path: string; hash: string; title: string; modified_at: string; doc: string; rank: number; highlighted: string;
-      }>(marker, marker, terms, collections ? JSON.stringify(collections) : null,
-        collections ? JSON.stringify(collections) : null, scope, scope, options.limit);
+    const rows = searchRankedFTS(store.db, terms, options.limit, collections, options.allowedPaths, marker);
     for (const [rank, row] of rows.entries()) {
       options.signal?.throwIfAborted();
       const file = `qmd://${row.collection}/${row.path}`;

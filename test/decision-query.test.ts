@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStore, type PassageRef, type QMDStore, type SearchOptions } from "../src/index.js";
-import { openDatabase } from "../src/db.js";
+import { isBun, openDatabase } from "../src/db.js";
 import { getEmbeddingFingerprint, hashContent, insertContent, insertDocument, type SearchResult } from "../src/store.js";
 
 let store: QMDStore;
@@ -44,6 +44,30 @@ function unwrapState(body: { state: Array<{
 }
 const decisionModel = { apiKey: "test-only-key", timeoutMs: 1000 };
 
+function explainSearch(matches: (sql: string) => boolean) {
+  const db = store.internal.db;
+  const prepare = db.prepare.bind(db);
+  const plans: string[][] = [];
+  const spy = vi.spyOn(db, "prepare").mockImplementation(sql => {
+    const statement = prepare(sql);
+    if (!matches(sql)) return statement;
+    return {
+      ...statement,
+      all<T>(...params: Parameters<typeof statement.all>) {
+        const explain = prepare(`EXPLAIN QUERY PLAN ${sql}`);
+        try {
+          plans.push(explain.all<{ detail: string }>(...params).map(row => row.detail));
+        } finally {
+          // Bun leaves EXPLAIN statements active until finalized.
+          if ("finalize" in explain && typeof explain.finalize === "function") explain.finalize();
+        }
+        return statement.all<T>(...params);
+      },
+    };
+  });
+  return { plans, restore: () => spy.mockRestore() };
+}
+
 test("SDK discovery preserves exact lane depth and scopes without expansion or remote scoring", async () => {
   for (let i = 0; i < 12; i++) await document(`allowed-${i}.md`, `discoveryneedle evidence ${i}`);
   for (let i = 0; i < 15; i++) await document(`denied-${i}.md`, `discoveryneedle ${i}`, "other");
@@ -64,6 +88,79 @@ test("SDK discovery preserves exact lane depth and scopes without expansion or r
   expect(vectors[0]).toMatchObject({ method: "vector", bestChunk: semantic.body, bestChunkPos: 0 });
   expect(fetch).not.toHaveBeenCalled();
   expect(expand).not.toHaveBeenCalled();
+});
+
+test("scoped BM25 ranks only eligible IDs before hydrating the winning excerpts", async () => {
+  const doc = await document("nest/keep.md", "Needle excerpt from allowed document.");
+  await document("nest/keep.md.bak", "needle needle needle");
+  const other = await document("unrestricted.md", "needle", "other");
+  await document("hidden.md", "needle needle", "hidden");
+  const base = { query: "needle", lane: "lex", limit: 10 } as const;
+  expect((await store.discoverCandidates({ ...base, collection: "docs" })).map(hit => hit.file).sort()).toEqual([
+    "qmd://docs/nest/keep.md", "qmd://docs/nest/keep.md.bak",
+  ]);
+  expect(await store.discoverCandidates({ ...base, collection: "docs", allowedPaths: { docs: [] } })).toEqual([]);
+
+  const { plans, restore } = explainSearch(sql => /\bbm25\(/i.test(sql));
+  const [winner] = await store.discoverCandidates({ ...base, collection: "docs", limit: 1,
+    allowedPaths: { docs: ["nest/keep.md", "nest/keep.md"] } });
+  restore();
+  expect(winner).toMatchObject({ file: doc.filepath, body: doc.body, bestChunk: doc.body, bestChunkPos: 0, rank: 0 });
+  expect(plans).toHaveLength(1);
+  expect(plans[0]).toEqual(expect.arrayContaining([
+    expect.stringMatching(/SCAN documents_fts VIRTUAL TABLE INDEX .*M/),
+    expect.stringMatching(/SEARCH restricted USING COVERING INDEX .+ \(scope_id=\? AND collection=\? AND path=\?\)/),
+    expect.stringMatching(/SEARCH allowed USING COVERING INDEX .+ \(scope_id=\? AND collection=\? AND path=\?\)/),
+  ]));
+  expect(plans[0]?.join("\n")).not.toMatch(/SCAN scope|SCAN paths|\b(?:SEARCH|SCAN) (?:c|content)\b/);
+
+  const mixed = await store.discoverCandidates({ ...base, collection: ["docs", "other", "hidden"],
+    allowedPaths: { docs: ["nest/keep.md"], hidden: [] } });
+  expect(mixed.map(hit => hit.file).sort()).toEqual([doc.filepath, other.filepath]);
+  expect(mixed.find(hit => hit.file === doc.filepath)?.score).toBe(winner?.score);
+  await expect(store.discoverCandidates({ ...base,
+    // @ts-expect-error Untyped callers must not widen an explicit undefined allowlist.
+    allowedPaths: { docs: ["nest/keep.md"], other: undefined },
+  })).rejects.toThrow(TypeError);
+
+  // Raw lexical search must not starve a scoped result behind a global top-K.
+  for (let i = 0; i < 15; i++) await document(`strong-${i}.md`, "needle needle needle", "hidden");
+  expect(await store.searchLex("needle", { collection: ["docs", "hidden"], limit: 1,
+    allowedPaths: { docs: ["nest/keep.md"], hidden: [] } })).toMatchObject([{ filepath: doc.filepath, body: doc.body }]);
+});
+
+test("raw lexical search keeps empty scopes empty and honors caller collection order on ties", async () => {
+  const first = await document("same.md", "needle", "docs");
+  const second = await document("same.md", "needle", "other");
+  expect(await store.searchLex("needle")).toHaveLength(2);
+  expect(await store.searchLex("needle", { collection: [] })).toEqual([]);
+  expect(await store.searchLex("needle", { collection: [" ", "\t"] })).toEqual([]);
+
+  const collection = ["other", ...Array.from({ length: 40_000 }, (_, i) => `missing-${i}`), "docs"];
+  const hits = await store.searchLex("needle", { collection, limit: 2 });
+  expect(hits.map(hit => hit.filepath)).toEqual([second.filepath, first.filepath]);
+  expect(hits[0]?.score).toBe(hits[1]?.score);
+  expect(await store.searchLex("needle", { collection, limit: 1 })).toMatchObject([{ filepath: second.filepath }]);
+});
+
+test.skipIf(!isBun)("scoped lexical queries clean up while a SQLite iterator is still open", async () => {
+  const first = await document("first.md", "needle");
+  const second = await document("second.md", "needle");
+  const db = store.internal.db;
+  const iterator = db.prepare("SELECT path FROM documents ORDER BY path").iterate();
+  try {
+    expect(iterator.next().value).toEqual({ path: "first.md" });
+    for (const [path, doc] of [["first.md", first], ["second.md", second]] as const) {
+      const hits = await store.searchLex("needle", { allowedPaths: { docs: [path] } });
+      expect(hits.map(hit => hit.filepath)).toEqual([doc.filepath]);
+    }
+    expect(db.prepare("SELECT name FROM sqlite_temp_master WHERE type = 'table' ORDER BY name").all())
+      .toEqual([{ name: "qmd_allowed_paths" }]);
+    expect(db.prepare("SELECT count(*) AS count FROM temp.qmd_allowed_paths").get()).toEqual({ count: 0 });
+    expect(iterator.next().value).toEqual({ path: "second.md" });
+  } finally {
+    iterator.return?.();
+  }
 });
 
 test("SDK discovery and search preserve the winning vector row and document occurrence", async () => {
@@ -97,7 +194,14 @@ test("SDK discovery and search preserve the winning vector row and document occu
   };
   const file = "qmd://other/nested/Alias.md";
   const displayPath = "other/nested/Alias.md";
+  const { plans, restore } = explainSearch(sql => /\bcv\.chunk_len\b/i.test(sql));
   const [raw] = await store.searchVector(query, { collection });
+  restore();
+  expect(plans).toHaveLength(1);
+  expect(plans[0]).toEqual(expect.arrayContaining([
+    expect.stringMatching(/SEARCH cv USING (?:COVERING )?INDEX sqlite_autoindex_content_vectors_1 \(hash=\? AND seq=\?\)/),
+  ]));
+  expect(plans[0]?.join("\n")).not.toMatch(/\bSCAN cv\b/);
   expect(raw).toMatchObject({ filepath: file, displayPath, body, chunkPos: ref.chunkPos, chunkLen: ref.chunkLen });
   expect(raw?.ref).toEqual(ref);
 

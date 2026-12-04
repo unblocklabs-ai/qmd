@@ -3807,6 +3807,32 @@ describe("Vector Search collection filter", () => {
     await cleanupTestDb(store);
   });
 
+  test("searchVec picks the lowest seq among equally close chunks of the same document", async () => {
+    const store = await createTestStore();
+    const model = "test-model";
+    const fingerprint = getEmbeddingFingerprint(model);
+    const now = new Date().toISOString();
+    const hash = "tied-chunks";
+    try {
+      await insertTestDocument(store.db, "sessions", { hash, body: "Earlier. Later.", displayPath: "tie.md" });
+      store.ensureVecTable(3);
+      const insertChunk = store.db.prepare(`
+        INSERT INTO content_vectors (hash, seq, pos, chunk_len, model, embed_fingerprint, embedded_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      const insertVector = store.db.prepare("INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)");
+      for (const [seq, pos, len] of [[2, 0, 8], [7, 9, 6]] as const) {
+        insertChunk.run(hash, seq, pos, len, model, fingerprint, now);
+        insertVector.run(`${hash}_${seq}`, new Float32Array([1, 0, 0]));
+      }
+
+      const hits = await store.searchVec("query", model, 1, ["sessions"], undefined, [1, 0, 0]);
+      expect(hits).toMatchObject([{ chunkPos: 0, chunkLen: 8, ref: { seq: 2 } }]);
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("searchVec adaptively retries until it has the requested unique content", async () => {
     const store = await createTestStore();
     const collection = await createTestCollection({ name: "memory", pwd: "/test/memory" });
@@ -4000,7 +4026,7 @@ describe("Vector Search collection filter", () => {
     }
   });
 
-  test("searchVec pre-ranks an exact large path allowlist", async () => {
+  test("searchVec pre-ranks large collection and exact path allowlists", async () => {
     const store = await createTestStore();
     const collection = await createTestCollection({ name: "sessions", pwd: "/test/sessions" });
     const model = "test-model";
@@ -4031,11 +4057,12 @@ describe("Vector Search collection filter", () => {
     })();
 
     const timings: Array<{ stage: VectorSearchStage; attempt?: number; candidateK?: number }> = [];
+    const collections = [...Array.from({ length: 40_000 }, (_, i) => `missing-${i}`), collection];
     const results = await store.searchVec(
       "ignored — embedding precomputed",
       model,
       5,
-      collection,
+      collections,
       undefined,
       [1, 0, 0],
       timing => timings.push(timing),
@@ -4047,9 +4074,7 @@ describe("Vector Search collection filter", () => {
     expect(timings.filter(timing => timing.stage === "vector_scan_knn")).toEqual([
       expect.objectContaining({ attempt: 1, candidateK: 20 }),
     ]);
-    expect(store.db.prepare(`
-      SELECT name FROM sqlite_temp_master WHERE name LIKE 'qmd_allowed_paths_%'
-    `).all()).toEqual([]);
+    expect(store.db.prepare("SELECT count(*) AS count FROM temp.qmd_allowed_paths").get()).toEqual({ count: 0 });
 
     await cleanupTestDb(store);
   });

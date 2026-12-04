@@ -1691,7 +1691,7 @@ export type Store = {
   toVirtualPath: (absolutePath: string) => string | null;
 
   // Search
-  searchFTS: (query: string, limit?: number, collectionName?: string | readonly string[]) => SearchResult[];
+  searchFTS: (query: string, limit?: number, collectionName?: string | readonly string[], allowedPaths?: AllowedDocumentPaths) => SearchResult[];
   searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths) => Promise<SearchResult[]>;
 
   // Query expansion & reranking
@@ -2169,7 +2169,8 @@ export async function generateEmbeddings(
   store: Store,
   options?: EmbedOptions
 ): Promise<EmbedResult> {
-  options?.signal?.throwIfAborted();
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   const db = store.db;
   const llm = getLlm(store);
   const model = options?.model ?? llm.embedModelName ?? DEFAULT_EMBED_MODEL;
@@ -2243,14 +2244,15 @@ export async function generateEmbeddings(
       retryQueue.delete(key);
     };
     const tryEmbedChunk = async (chunk: ChunkItem): Promise<boolean> => {
+      if (signal?.aborted) return false;
       try {
         const text = formatDocForEmbedding(chunk.text, chunk.title, embedModelUri);
         const result = await session.embed(text, { model });
+        if (signal?.aborted) return false;
         if (!result) {
           recordFailure(chunk, "embedding returned no vector");
           return false;
         }
-        options?.signal?.throwIfAborted();
         if (persistChunk(chunk, result.embedding)) {
           chunksEmbedded++;
           successesSinceRetry++;
@@ -2258,6 +2260,7 @@ export async function generateEmbeddings(
         clearFailure(chunk);
         return true;
       } catch (error) {
+        if (signal?.aborted) return false;
         recordFailure(chunk, reasonFromError(error));
         return false;
       }
@@ -2274,6 +2277,7 @@ export async function generateEmbeddings(
       do {
         let retried = 0;
         for (const [key, chunk] of [...retryQueue]) {
+          if (signal?.aborted) return;
           const failure = failures.get(key);
           if (!failure || failure.attempts >= MAX_RETRY_ATTEMPTS) continue;
           retried++;
@@ -2288,6 +2292,7 @@ export async function generateEmbeddings(
     const batches = buildEmbeddingBatches(docsToEmbed, maxDocsPerBatch, maxBatchBytes);
 
     for (const batchMeta of batches) {
+      signal?.throwIfAborted();
       // Abort early if session has been invalidated
       if (!session.isValid) {
         console.warn(`⚠ Session expired — skipping remaining document batches`);
@@ -2300,6 +2305,7 @@ export async function generateEmbeddings(
       const batchBytes = batchMeta.reduce((sum, doc) => sum + Math.max(0, doc.bytes), 0);
 
       for (const doc of batchDocs) {
+        signal?.throwIfAborted();
         const title = extractTitle(doc.body, doc.path);
         let chunks: { text: string; pos: number; tokens: number }[];
         if (chunkStrategy === "semantic") {
@@ -2337,7 +2343,8 @@ export async function generateEmbeddings(
           );
         }
 
-        if (session.signal.aborted || options?.signal?.aborted) {
+        signal?.throwIfAborted();
+        if (session.signal.aborted) {
           throw new Error("Embedding aborted before writing chunks");
         }
         removeStaleEmbeddingChunks(db, doc.hash, model, fingerprint);
@@ -2378,6 +2385,7 @@ export async function generateEmbeddings(
         const firstChunk = batchChunks[0]!;
         const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title, embedModelUri);
         const firstResult = await session.embed(firstText, { model });
+        signal?.throwIfAborted();
         if (!firstResult) {
           throw new Error("Failed to get embedding dimensions from first chunk");
         }
@@ -2389,6 +2397,7 @@ export async function generateEmbeddings(
       let batchChunkBytesProcessed = 0;
 
       for (let batchStart = 0; batchStart < batchChunks.length; batchStart += BATCH_SIZE) {
+        if (signal?.aborted) break;
         // Abort early if session has been invalidated (e.g. max duration exceeded)
         if (!session.isValid) {
           const remainingChunks = batchChunks.slice(batchStart);
@@ -2412,7 +2421,7 @@ export async function generateEmbeddings(
 
         try {
           const embeddings = await session.embedBatch(texts, { model });
-          options?.signal?.throwIfAborted();
+          if (signal?.aborted) break;
           for (let i = 0; i < chunkBatch.length; i++) {
             const chunk = chunkBatch[i]!;
             const embedding = embeddings[i];
@@ -2429,6 +2438,7 @@ export async function generateEmbeddings(
           }
           await retryFailedChunks();
         } catch (error) {
+          if (signal?.aborted) break;
           // Batch failed — try individual embeddings as fallback. If an
           // individual retry succeeds, any prior failure for that chunk is
           // cleared, so the visible error count reflects outstanding failures.
@@ -2438,6 +2448,7 @@ export async function generateEmbeddings(
             batchChunkBytesProcessed += chunkBatch.reduce((sum, c) => sum + c.bytes, 0);
           } else {
             for (const chunk of chunkBatch) {
+              if (signal?.aborted) break;
               await tryEmbedChunk(chunk);
               batchChunkBytesProcessed += chunk.bytes;
               await retryFailedChunks();
@@ -2445,6 +2456,7 @@ export async function generateEmbeddings(
           }
         }
 
+        if (signal?.aborted) break;
         const proportionalBytes = totalBatchChunkBytes === 0
           ? batchBytes
           : Math.min(batchBytes, Math.round((batchChunkBytesProcessed / totalBatchChunkBytes) * batchBytes));
@@ -2464,14 +2476,17 @@ export async function generateEmbeddings(
       if (removedPartialChunks > 0) {
         chunksEmbedded = Math.max(0, chunksEmbedded - removedPartialChunks);
       }
+      signal?.throwIfAborted();
 
       bytesProcessed += batchBytes;
       options?.onProgress?.({ chunksEmbedded, totalChunks, bytesProcessed, totalBytes, errors: activeErrorCount(), failures: failureList() });
     }
 
     return { chunksEmbedded, errors: activeErrorCount(), failures: failureList() };
-  }), { maxDuration: options?.maxDurationMs ?? DEFAULT_EMBED_MAX_DURATION_MS, name: 'generateEmbeddings', signal: options?.signal });
-  options?.signal?.throwIfAborted();
+  }), { maxDuration: options?.maxDurationMs ?? DEFAULT_EMBED_MAX_DURATION_MS, name: 'generateEmbeddings', signal }).catch((error: unknown) => {
+    signal?.throwIfAborted();
+    throw error;
+  });
 
   return {
     docsProcessed: totalDocs,
@@ -2534,7 +2549,7 @@ export function createStore(dbPath?: string): Store {
     toVirtualPath: (absolutePath: string) => toVirtualPath(db, absolutePath),
 
     // Search
-    searchFTS: (query: string, limit?: number, collectionName?: string | readonly string[]) => searchFTS(db, query, limit, collectionName),
+    searchFTS: (query, limit, collectionName, allowedPaths) => searchFTS(db, query, limit, collectionName, allowedPaths),
     searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), trace, allowedPaths),
 
     // Query expansion & reranking
@@ -4318,6 +4333,7 @@ export function validateLexQuery(query: string): string | null {
 /** One collection, several (OR), or all (undefined). */
 type CollectionScope = string | readonly string[] | undefined;
 
+/** An omitted collection is unrestricted; an empty array permits no paths. */
 export type AllowedDocumentPaths = Readonly<Record<string, readonly string[]>>;
 
 function scopedCollectionNames(scope: CollectionScope): string[] | undefined {
@@ -4325,107 +4341,152 @@ function scopedCollectionNames(scope: CollectionScope): string[] | undefined {
   const names = (typeof scope === "string" ? [scope] : Array.from(scope))
     .map(n => n.trim())
     .filter(n => n.length > 0);
-  return names.length > 0 ? Array.from(new Set(names)) : undefined;
+  return Array.from(new Set(names));
 }
 
-function mergeSearchResultsByScore(lists: SearchResult[][], limit: number): SearchResult[] {
-  const best = new Map<string, SearchResult>();
-  for (const list of lists) {
-    for (const r of list) {
-      const prev = best.get(r.filepath);
-      if (!prev || r.score > prev.score) best.set(r.filepath, r);
-    }
+const COLLECTION_FILTER = "AND d.collection IN (SELECT value FROM json_each(?))";
+
+/** Rank an FTS5 expression in scope, then hydrate only the winning rowids. */
+export function searchRankedFTS(db: Database, expression: string, limit: number,
+  collections: readonly string[] | undefined, allowedPaths?: AllowedDocumentPaths, marker?: string,
+  orderByCollectionScope = false) {
+  if (collections?.length === 0 || limit === 0) return [];
+  const scope = materializeAllowedPaths(db, allowedPaths);
+  const ordered = orderByCollectionScope && collections !== undefined && collections.length > 1;
+  const highlight = marker !== undefined;
+  try {
+    // Read ranks and hydrated rows from one snapshot, even if another writer updates the index.
+    return db.transaction(() => {
+      const collectionJson = collections ? JSON.stringify(collections) : undefined;
+      const rankParams = collectionJson === undefined ? [expression]
+        : ordered ? [collectionJson, expression] : [expression, collectionJson];
+      // CROSS JOIN keeps FTS MATCH ahead of relational filters, without a global candidate cap.
+      const ranked = db.prepare(`
+        ${ordered ? "WITH requested AS MATERIALIZED (SELECT key, value FROM json_each(?))" : ""}
+        SELECT d.id, bm25(documents_fts, 1.5, 4.0, 1.0) AS rank
+        FROM documents_fts
+        CROSS JOIN documents d ON d.id = documents_fts.rowid
+        ${ordered ? "CROSS JOIN requested ON requested.value = d.collection" : ""}
+        WHERE documents_fts MATCH ? AND d.active = 1
+          ${collections && !ordered ? COLLECTION_FILTER : ""}
+          ${scope?.filterSql ?? ""}
+        ORDER BY rank, ${ordered ? "requested.key" : "d.collection"}, d.path LIMIT ?
+      `).all<{ id: number; rank: number }>(...rankParams, ...(scope ? [scope.id] : []), limit);
+      if (ranked.length === 0) return [];
+
+      const ids = JSON.stringify(ranked.map(row => row.id));
+      const rows = db.prepare(`
+        SELECT d.id, d.collection, d.path, d.hash, d.title, d.modified_at, c.doc,
+          ${highlight ? "highlight(documents_fts, 2, ?, ?)" : "''"} AS highlighted
+        FROM json_each(?) AS winner
+        CROSS JOIN documents d ON d.id = winner.value
+        ${highlight ? "CROSS JOIN documents_fts ON documents_fts.rowid = d.id" : ""}
+        CROSS JOIN content c ON c.hash = d.hash
+        ${highlight ? "WHERE documents_fts MATCH ?" : ""}
+      `).all<{
+        id: number; collection: string; path: string; hash: string; title: string;
+        modified_at: string; doc: string; highlighted: string;
+      }>(...(highlight ? [marker, marker, ids, expression] : [ids]));
+      const byId = new Map(rows.map(row => [row.id, row]));
+      return ranked.flatMap(({ id, rank }) => {
+        const row = byId.get(id);
+        return row ? [{ ...row, rank }] : [];
+      });
+    })();
+  } finally {
+    scope?.close();
   }
-  return Array.from(best.values())
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit);
 }
 
-export function searchFTS(db: Database, query: string, limit: number = 20, collectionName?: string | readonly string[]): SearchResult[] {
-  const names = scopedCollectionNames(collectionName);
-  // Search each requested collection before merging/truncating so a large
-  // unrelated collection cannot occupy global top-k and starve the rest (#775).
-  if (names && names.length > 1) {
-    return mergeSearchResultsByScore(names.map(name => searchFTS(db, query, limit, name)), limit);
-  }
-  const collectionFilter = names?.[0];
-
+export function searchFTS(db: Database, query: string, limit: number = 20,
+  collectionName?: string | readonly string[], allowedPaths?: AllowedDocumentPaths): SearchResult[] {
   const ftsQuery = buildFTS5Query(query);
   if (!ftsQuery) return [];
-
-  // Use a CTE to force FTS5 to run first, then filter by collection.
-  // Without the CTE, SQLite's query planner combines FTS5 MATCH with the
-  // collection filter in a single WHERE clause, which can cause it to
-  // abandon the FTS5 index and fall back to a full scan — turning an 8ms
-  // query into a 17-second query on large collections.
-  const params: (string | number)[] = [ftsQuery];
-
-  // When filtering by collection, fetch extra candidates from the FTS index
-  // since some will be filtered out. Without a collection filter we can
-  // fetch exactly the requested limit.
-  const ftsLimit = collectionFilter ? limit * 10 : limit;
-
-  let sql = `
-    WITH fts_matches AS (
-      SELECT rowid, bm25(documents_fts, 1.5, 4.0, 1.0) as bm25_score
-      FROM documents_fts
-      WHERE documents_fts MATCH ?
-      ORDER BY bm25_score ASC
-      LIMIT ${ftsLimit}
-    )
-    SELECT
-      'qmd://' || d.collection || '/' || d.path as filepath,
-      d.collection || '/' || d.path as display_path,
-      d.collection,
-      d.path,
-      d.title,
-      content.doc as body,
-      d.hash,
-      fm.bm25_score
-    FROM fts_matches fm
-    JOIN documents d ON d.id = fm.rowid
-    JOIN content ON content.hash = d.hash
-    WHERE d.active = 1
-  `;
-
-  if (collectionFilter) {
-    sql += ` AND d.collection = ?`;
-    params.push(String(collectionFilter));
-  }
-
-  // bm25 lower is better; sort ascending.
-  sql += ` ORDER BY fm.bm25_score ASC LIMIT ?`;
-  params.push(limit);
-
-  const rows = db.prepare(sql).all<{
-    filepath: string; display_path: string; collection: string; path: string;
-    title: string; body: string; hash: string; bm25_score: number;
-  }>(...params);
+  const rows = searchRankedFTS(db, ftsQuery, limit, scopedCollectionNames(collectionName), allowedPaths, undefined, true);
   return rows.map(row => {
     // Convert bm25 (negative, lower is better) into a stable [0..1) score where higher is better.
     // FTS5 BM25 scores are negative (e.g., -10 is strong, -2 is weak).
     // |x| / (1 + |x|) maps: strong(-10)→0.91, medium(-2)→0.67, weak(-0.5)→0.33, none(0)→0.
     // Monotonic and query-independent — no per-query normalization needed.
-    const score = Math.abs(row.bm25_score) / (1 + Math.abs(row.bm25_score));
+    const score = Math.abs(row.rank) / (1 + Math.abs(row.rank));
+    const displayPath = `${row.collection}/${row.path}`;
+    const filepath = `qmd://${displayPath}`;
     return {
-      filepath: row.filepath,
-      displayPath: row.display_path,
+      filepath,
+      displayPath,
       title: row.title,
       hash: row.hash,
       docid: getDocid(row.hash),
       collectionName: row.collection,
       modifiedAt: "",  // Not available in FTS query
-      bodyLength: row.body.length,
-      body: row.body,
-      context: getContextForFile(db, row.filepath),
+      bodyLength: row.doc.length,
+      body: row.doc,
+      context: getContextForFile(db, filepath),
       score,
       source: "fts" as const,
       ref: {
         collection: row.collection, path: row.path, docHash: row.hash,
-        chunkPos: 0, chunkLen: row.body.length, seq: null, embedFingerprint: null,
+        chunkPos: 0, chunkLen: row.doc.length, seq: null, embedFingerprint: null,
       },
     };
   });
+}
+
+let allowedPathScopeSequence = 0;
+
+type AllowedPathScope = {
+  id: number;
+  filterSql: string;
+  close: () => void;
+};
+
+function materializeAllowedPaths(
+  db: Database,
+  allowedPaths: AllowedDocumentPaths | undefined,
+): AllowedPathScope | undefined {
+  if (allowedPaths === undefined) return undefined;
+  const entries = Object.entries(allowedPaths);
+  if (entries.length === 0) return undefined;
+  for (const [collection, paths] of entries) {
+    if (!Array.isArray(paths)) throw new TypeError(`allowedPaths[${JSON.stringify(collection)}] must be an array`);
+  }
+  const id = ++allowedPathScopeSequence;
+  db.exec(`CREATE TEMP TABLE IF NOT EXISTS qmd_allowed_paths (
+    scope_id INTEGER NOT NULL,
+    collection TEXT NOT NULL,
+    path TEXT NOT NULL,
+    PRIMARY KEY (scope_id, collection, path)
+  )`);
+  const insert = db.prepare("INSERT OR IGNORE INTO temp.qmd_allowed_paths (scope_id, collection, path) VALUES (?, ?, ?)");
+  db.transaction(() => {
+    for (const [collection, paths] of entries) {
+      // Reserve the empty key for the collection marker, including for an empty allowlist.
+      insert.run(id, collection, "");
+      for (const path of paths) insert.run(id, collection, "/" + path);
+    }
+  })();
+  return {
+    id,
+    filterSql: `AND NOT EXISTS (
+      SELECT 1 FROM temp.qmd_allowed_paths AS restricted
+      WHERE restricted.scope_id = ?
+        AND restricted.collection = d.collection
+        AND restricted.path = ''
+        AND NOT EXISTS (
+          SELECT 1 FROM temp.qmd_allowed_paths AS allowed
+          WHERE allowed.scope_id = restricted.scope_id
+            AND allowed.collection = d.collection
+            AND allowed.path = '/' || d.path
+        )
+    )`,
+    close: () => {
+      try {
+        db.prepare("DELETE FROM temp.qmd_allowed_paths WHERE scope_id = ?").run(id);
+      } catch {
+        // Cleanup must not mask the search result or error. Scope IDs are never reused.
+      }
+    },
+  };
 }
 
 // =============================================================================
@@ -4436,51 +4497,6 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
 const SQLITE_VEC_MAX_K = 4096;
 
 type VecMatch = { hash_seq: string; distance: number };
-
-let allowedPathScopeSequence = 0;
-
-type AllowedPathScope = {
-  filterSql: string;
-  close: () => void;
-};
-
-function materializeAllowedPaths(
-  db: Database,
-  allowedPaths: AllowedDocumentPaths | undefined,
-): AllowedPathScope | undefined {
-  if (allowedPaths === undefined) return undefined;
-  const table = `qmd_allowed_paths_${++allowedPathScopeSequence}`;
-  db.exec(`CREATE TEMP TABLE ${table} (
-    collection TEXT NOT NULL,
-    path TEXT,
-    UNIQUE (collection, path)
-  )`);
-  try {
-    const insert = db.prepare(`INSERT OR IGNORE INTO ${table} (collection, path) VALUES (?, ?)`);
-    db.transaction(() => {
-      for (const [collection, paths] of Object.entries(allowedPaths)) {
-        insert.run(collection, null);
-        for (const path of paths) insert.run(collection, path);
-      }
-    })();
-  } catch (error) {
-    db.exec(`DROP TABLE ${table}`);
-    throw error;
-  }
-  return {
-    filterSql: `AND NOT EXISTS (
-      SELECT 1 FROM ${table} AS restricted
-      WHERE restricted.collection = d.collection
-        AND restricted.path IS NULL
-        AND NOT EXISTS (
-          SELECT 1 FROM ${table} AS allowed
-          WHERE allowed.collection = d.collection
-            AND allowed.path = d.path
-        )
-    )`,
-    close: () => db.exec(`DROP TABLE ${table}`),
-  };
-}
 
 /**
  * Exact sqlite-vec KNN constrained to active, current-model document chunks.
@@ -4496,13 +4512,10 @@ function knnVecScan(
   k: number,
   model: string,
   fingerprint: string,
-  collectionNames: readonly string[] | undefined,
-  allowedPathFilter: string,
+  collectionJson: string | undefined,
+  scope: AllowedPathScope | undefined,
 ): VecMatch[] {
   const vecK = Math.max(1, Math.min(SQLITE_VEC_MAX_K, k));
-  const collectionFilter = collectionNames
-    ? `AND d.collection IN (${collectionNames.map(() => "?").join(",")})`
-    : "";
   return db.prepare(`
     SELECT hash_seq, distance
     FROM vectors_vec
@@ -4515,15 +4528,16 @@ function knnVecScan(
         WHERE d.active = 1
           AND cv.model = ?
           AND cv.embed_fingerprint = ?
-          ${collectionFilter}
-          ${allowedPathFilter}
+          ${collectionJson ? COLLECTION_FILTER : ""}
+          ${scope?.filterSql ?? ""}
       )
   `).all(
     new Float32Array(embedding),
     vecK,
     model,
     fingerprint,
-    ...(collectionNames ?? []),
+    ...(collectionJson ? [collectionJson] : []),
+    ...(scope ? [scope.id] : []),
   ) as VecMatch[];
 }
 
@@ -4540,7 +4554,8 @@ export async function searchVec(db: Database, query: string, model: string, limi
   const names = scopedCollectionNames(collectionName);
   trace?.({ stage: "scope_resolution", durationMs: performance.now() - scopeStart });
   // An explicit empty allowlist must never broaden into a global search.
-  if (collectionName !== undefined && names === undefined) return [];
+  if (names?.length === 0) return [];
+  const collectionJson = names ? JSON.stringify(names) : undefined;
 
   const embeddingStart = performance.now();
   const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session, llm);
@@ -4549,14 +4564,13 @@ export async function searchVec(db: Database, query: string, model: string, limi
 
   const fingerprint = getEmbeddingFingerprint(model, getEmbeddingChunkStrategy(db));
   const allowedPathScope = materializeAllowedPaths(db, allowedPaths);
-  const allowedPathFilter = allowedPathScope?.filterSql ?? "";
   let candidateK = Math.min(SQLITE_VEC_MAX_K, Math.max(20, requestedLimit * 4));
   let attempt = 1;
 
   try {
     while (true) {
       const vectorScanStart = performance.now();
-      const vecResults = knnVecScan(db, embedding, candidateK, model, fingerprint, names, allowedPathFilter);
+      const vecResults = knnVecScan(db, embedding, candidateK, model, fingerprint, collectionJson, allowedPathScope);
       trace?.({
         stage: "vector_scan_knn",
         durationMs: performance.now() - vectorScanStart,
@@ -4566,12 +4580,11 @@ export async function searchVec(db: Database, query: string, model: string, limi
       if (vecResults.length === 0) return [];
 
       const hydrationStart = performance.now();
-      const hashSeqs = vecResults.map(result => result.hash_seq);
       const distanceMap = new Map(vecResults.map(result => [result.hash_seq, result.distance]));
-      const placeholders = hashSeqs.map(() => "?").join(",");
-      const collectionFilter = names
-        ? `AND d.collection IN (${names.map(() => "?").join(",")})`
-        : "";
+      const keys = JSON.stringify(vecResults.map(({ hash_seq }) => {
+        const separator = hash_seq.lastIndexOf("_");
+        return [hash_seq.slice(0, separator), Number(hash_seq.slice(separator + 1))];
+      }));
       const docRows = withLazyContentVectorMigration(db, () => db.prepare(`
         SELECT
           cv.hash || '_' || cv.seq AS hash_seq,
@@ -4586,20 +4599,22 @@ export async function searchVec(db: Database, query: string, model: string, limi
           d.collection || '/' || d.path AS display_path,
           d.title,
           content.doc AS body
-        FROM content_vectors cv
-        JOIN documents d ON d.hash = cv.hash
-        JOIN content ON content.hash = d.hash
-        WHERE cv.hash || '_' || cv.seq IN (${placeholders})
-          AND d.active = 1
+        FROM json_each(?) AS k
+        CROSS JOIN content_vectors cv ON cv.hash = json_extract(k.value, '$[0]')
+          AND cv.seq = json_extract(k.value, '$[1]')
+        CROSS JOIN documents d ON d.hash = cv.hash
+        CROSS JOIN content ON content.hash = d.hash
+        WHERE d.active = 1
           AND cv.model = ?
           AND cv.embed_fingerprint = ?
-          ${collectionFilter}
-          ${allowedPathFilter}
+          ${collectionJson ? COLLECTION_FILTER : ""}
+          ${allowedPathScope?.filterSql ?? ""}
       `).all(
-        ...hashSeqs,
+        keys,
         model,
         fingerprint,
-        ...(names ?? []),
+        ...(collectionJson ? [collectionJson] : []),
+        ...(allowedPathScope ? [allowedPathScope.id] : []),
       ) as Array<{
         hash_seq: string;
         hash: string;
@@ -4649,7 +4664,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
         existing.paths.set(row.filepath, row);
         if (
           distance < existing.bestDist
-          || (distance === existing.bestDist && pathOrder(row, existing.bestChunk) < 0)
+          || (distance === existing.bestDist && (pathOrder(row, existing.bestChunk) || row.seq - existing.bestChunk.seq) < 0)
         ) {
           existing.bestChunk = row;
           existing.bestDist = distance;

@@ -221,6 +221,7 @@ export interface SearchOptions extends Pick<HybridQueryOptions, "decisionModel" 
 export interface LexSearchOptions {
   limit?: number;
   collection?: string | string[];
+  allowedPaths?: AllowedDocumentPaths;
 }
 
 /**
@@ -377,6 +378,11 @@ export interface QMDStore {
     maxBatchBytes?: number;
     /** Persisted index-wide strategy. Changing it requires an unscoped embed. */
     chunkStrategy?: ChunkStrategy;
+    /**
+     * Stop cooperatively and reject with the abort reason. Completed documents retain their
+     * embeddings; forced clears and chunk-strategy updates commit before embedding starts.
+     */
+    signal?: AbortSignal;
     onProgress?: (info: EmbedProgress) => void;
   }): Promise<EmbedResult>;
 
@@ -505,7 +511,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
         trace: opts.trace, timeContext: opts.timeContext,
       });
     },
-    searchLex: async (q, opts) => internal.searchFTS(q, opts?.limit, opts?.collection),
+    searchLex: async (q, opts) => internal.searchFTS(q, opts?.limit, opts?.collection, opts?.allowedPaths),
     searchVector: async (q, opts) => internal.searchVec(q, llm.embedModelName, opts?.limit, opts?.collection, undefined, undefined, opts?.trace),
     vsearch: async (q, opts) => vectorSearchQuery(internal, q, opts),
     expandQuery: async (q) => internal.expandQuery(q),
@@ -606,6 +612,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
         maxDocsPerBatch: embedOpts?.maxDocsPerBatch,
         maxBatchBytes: embedOpts?.maxBatchBytes,
         chunkStrategy: embedOpts?.chunkStrategy,
+        signal: embedOpts?.signal,
         onProgress: embedOpts?.onProgress,
       });
     },

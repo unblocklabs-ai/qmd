@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changes
+
+- Use indexed path scopes and hydrate only the top BM25 hits; hydrate vector hits by their chunk primary keys.
+- Add `LexSearchOptions.allowedPaths` for exact per-collection path filtering.
+- Support cooperative cancellation in SDK `store.embed({ signal })` while retaining completed embeddings.
+
 ## [3.3.1] - 2026-11-27
 
 ### Fixes

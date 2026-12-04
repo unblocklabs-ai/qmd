@@ -1274,6 +1274,64 @@ describe("embed", () => {
     }
   });
 
+  test("store.embed aborts at a chunk-batch boundary and resumes only pending documents", async () => {
+    const store = await createStore({ dbPath: freshDbPath(), config: {
+      collections: { docs: { projected: true } },
+    } });
+    const fakeLlm = createFakeEmbedLlm();
+    setDefaultLlamaCpp(Object.assign(store.internal.llm!, createFakeTokenizer(), fakeLlm));
+    const controller = new AbortController();
+    const reason = new Error("stop embedding");
+    const db = store.internal.db;
+    const counts = () => [
+      db.prepare("SELECT COUNT(*) AS count FROM content_vectors").get(),
+      db.prepare("SELECT COUNT(*) AS count FROM vectors_vec").get(),
+    ];
+
+    try {
+      for (let i = 0; i < 34; i++) await store.upsertDocument("docs", `doc-${i}.md`, `Unique document ${i}`);
+      await expect(store.embed({
+        maxDocsPerBatch: 33,
+        signal: controller.signal,
+        onProgress: ({ chunksEmbedded }) => { if (chunksEmbedded === 32) controller.abort(reason); },
+      })).rejects.toBe(reason);
+      expect(fakeLlm.embedBatchCalls.map(batch => batch.length)).toEqual([32]);
+      expect(counts()).toEqual([{ count: 32 }, { count: 32 }]);
+
+      // A pre-aborted forced run must not clear the completed vectors.
+      await expect(store.embed({ force: true, signal: controller.signal })).rejects.toBe(reason);
+      expect(counts()).toEqual([{ count: 32 }, { count: 32 }]);
+      expect(await store.embed()).toMatchObject({ docsProcessed: 2, chunksEmbedded: 2, errors: 0 });
+      expect(fakeLlm.embedBatchCalls.map(batch => batch.length)).toEqual([32, 2]);
+      expect(counts()).toEqual([{ count: 34 }, { count: 34 }]);
+    } finally {
+      setDefaultLlamaCpp(null);
+      await store.close();
+    }
+  });
+
+  test("store.embed preserves the caller's abort reason when an in-flight embedding rejects", async () => {
+    const store = await createStore({ dbPath: freshDbPath(), config: {
+      collections: { docs: { projected: true } },
+    } });
+    const controller = new AbortController();
+    const reason = new Error("caller canceled");
+    setDefaultLlamaCpp(Object.assign(store.internal.llm!, createFakeTokenizer(), {
+      embed: async () => {
+        await Promise.resolve();
+        controller.abort(reason);
+        throw new Error("embedding backend failed");
+      },
+    }));
+    try {
+      await store.upsertDocument("docs", "doc.md", "A pending document");
+      await expect(store.embed({ signal: controller.signal })).rejects.toBe(reason);
+    } finally {
+      setDefaultLlamaCpp(null);
+      await store.close();
+    }
+  });
+
   test("store.embed scopes pending documents to the requested collection", async () => {
     const store = await createStore({
       dbPath: freshDbPath(),
