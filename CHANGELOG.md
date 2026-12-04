@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [3.3.2] - 2026-12-04
+
 ### Changes
 
 - Use indexed path scopes and hydrate only the top BM25 hits; hydrate vector hits by their chunk primary keys.
