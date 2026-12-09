@@ -104,6 +104,7 @@ import {
 } from "./collections.js";
 
 export { openReadOnlySnapshot, type ReadOnlySnapshot, type SnapshotDocument } from "./snapshot.js";
+export { openReadOnlyVectorScanner, type ReadOnlyVectorScanner, type VectorScanOptions } from "./store.js";
 export {
   createStructuralNoiseCheck, OPENCLAW_REM_NOISE_DETECTOR,
   type StructuralNoiseDetector, type StructuralNoiseOptions, type StructuralNoiseSpan,
@@ -353,6 +354,8 @@ export interface QMDStore {
   /** Re-index collections by scanning the filesystem */
   update(options?: {
     collections?: string[];
+    /** Files per batch before yielding to the event loop (default 8; 0 disables). */
+    yieldEveryFiles?: number;
     onProgress?: (info: UpdateProgress) => void;
   }): Promise<UpdateResult>;
 
@@ -577,6 +580,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
       for (const col of filtered) {
         const result = await reindexCollection(internal, col.path, col.pattern || "**/*.md", col.name, {
           ignorePatterns: col.ignore,
+          yieldEveryFiles: updateOpts?.yieldEveryFiles,
           onProgress: updateOpts?.onProgress
             ? (info) => updateOpts.onProgress!({ collection: col.name, ...info })
             : undefined,

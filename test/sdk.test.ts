@@ -9,6 +9,8 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } fr
 import { mkdtemp, writeFile, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import { existsSync, writeFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import YAML from "yaml";
 import {
@@ -21,6 +23,7 @@ import {
   type SearchOptions,
   type LexSearchOptions,
   type VectorSearchOptions,
+  type VectorSearchTiming,
   type ExpandQueryOptions,
 } from "../src/index.js";
 import { setDefaultLlamaCpp } from "../src/llm.js";
@@ -63,6 +66,61 @@ afterAll(async () => {
 function freshDbPath(): string {
   return join(testDir, `test-${Date.now()}-${Math.random().toString(36).slice(2)}.sqlite`);
 }
+
+test.skipIf("Bun" in globalThis)("worker scans and hydrates one scoped WAL snapshot, then releases it", async () => {
+  const dbPath = freshDbPath();
+  const writer = await createStore({ dbPath, config: { global_context: "before", collections: {
+    docs: { projected: true }, private: { projected: true },
+  } } });
+  const gate = new Int32Array(new SharedArrayBuffer(4));
+  let worker: Worker | undefined;
+  try {
+    const { hash } = await writer.upsertDocument("docs", "note.md", "a".repeat(24));
+    await writer.upsertDocument("docs", "alias.md", "a".repeat(24));
+    await writer.upsertDocument("private", "hidden.md", "a".repeat(24));
+    const { hash: other } = await writer.upsertDocument("docs", "other.md", "other");
+    const model = "worker-test";
+    writer.internal.ensureVecTable(2);
+    for (let seq = 0; seq < 24; seq++) {
+      writer.internal.insertEmbedding(hash, seq, seq, new Float32Array([1, 0]), model, "now", 24, undefined, 1);
+    }
+    writer.internal.insertEmbedding(other, 0, 0, new Float32Array([0, 1]), model, "now", 1, undefined, 5);
+    const options = { embedding: [1, 0], model, limit: 2, collections: ["private", "docs"],
+      allowedPaths: { private: [], docs: ["alias.md", "note.md", "other.md"] } };
+    const trace: Omit<VectorSearchTiming, "durationMs">[] = [];
+    const expected = await writer.internal.searchVec("", model, 2, options.collections, undefined, options.embedding,
+      ({ durationMs, ...event }) => trace.push(event), options.allowedPaths);
+    expect(expected).toMatchObject([
+      { filepath: "qmd://docs/alias.md", context: "before", aliases: [{ filepath: "qmd://docs/note.md" }], ref: { seq: 0 } },
+      { filepath: "qmd://docs/other.md" },
+    ]);
+    expect(trace.filter(t => t.stage === "vector_scan_knn").map(t => t.candidateK)).toEqual([20, 40]);
+
+    worker = new Worker(new URL("./_helpers/vector-scan-worker.ts", import.meta.url), {
+      execArgv: ["--import", "tsx"], workerData: { dbPath, options, gate },
+    });
+    expect(await once(worker, "message")).toEqual(["after-knn"]);
+    const reply = once(worker, "message");
+    await writer.setGlobalContext("after");
+    await writer.retractDocument("docs", "alias.md");
+    Atomics.store(gate, 0, 1);
+    Atomics.notify(gate, 0);
+    const [result] = await reply;
+    expect(result.hits).toEqual(expected);
+    expect(result.trace).toEqual(trace);
+    expect(result.fresh).toMatchObject([{ filepath: "qmd://docs/note.md", context: "after" }, { filepath: "qmd://docs/other.md" }]);
+    expect(result.empty).toEqual([]);
+    writer.internal.db.exec("PRAGMA busy_timeout = 0");
+    expect(writer.internal.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get())
+      .toEqual({ busy: 0, log: 0, checkpointed: 0 });
+    const exited = once(worker, "exit");
+    worker.postMessage("close");
+    expect(await exited).toEqual([0]);
+  } finally {
+    await worker?.terminate();
+    await writer.close();
+  }
+});
 
 describe("projected corpus", () => {
   test("filesystem updates ignore projected collections, including after reopening without config", async () => {
@@ -1062,6 +1120,27 @@ describe("index health", () => {
 // =============================================================================
 
 describe("update", () => {
+  test("yields to foreground work between file batches without changing update counts", async () => {
+    const path = await mkdtemp(join(testDir, "batched-"));
+    const store = await createStore({ dbPath: freshDbPath(), config: { collections: { docs: { path } } } });
+    try {
+      for (const file of ["keep", "change", "remove"]) await writeFile(join(path, file + ".md"), file);
+      await store.update();
+      await rm(join(path, "remove.md"));
+      await writeFile(join(path, "change.md"), "changed");
+      await writeFile(join(path, "new.md"), "new");
+      let processed = 0;
+      let heartbeatAt = 0;
+      const result = await store.update({ yieldEveryFiles: 2, onProgress: ({ current }) => {
+        processed = current;
+        if (current === 1) setImmediate(() => { heartbeatAt = processed; });
+      } });
+      expect(heartbeatAt).toBe(2);
+      expect(result).toMatchObject({ indexed: 1, updated: 1, unchanged: 1, removed: 1, skipped: 0 });
+    } finally {
+      await store.close();
+    }
+  });
   test("indexes files and returns correct stats", async () => {
     const store = await createStore({
       dbPath: freshDbPath(),

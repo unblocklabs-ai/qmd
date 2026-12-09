@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-08
+
+### Features
+
+- Export `openReadOnlyVectorScanner(dbPath)` and `VectorScanOptions` / `ReadOnlyVectorScanner` for read-only, single-snapshot `sqlite-vec` scans (suitable for worker threads) that release WAL locks cleanly after each scan without running DDL or migrations.
+- Add configurable cooperative event-loop yielding (`yieldEveryFiles`, default `8`, `0` disables) to `reindexCollection` and SDK `store.update()` to prevent main-thread starvation during large collection scans.
+
 ## [3.3.2] - 2026-12-04
 
 ### Changes

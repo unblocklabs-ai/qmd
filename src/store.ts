@@ -11,7 +11,7 @@
  *   const store = createStore();
  */
 
-import { openDatabase, loadSqliteVec } from "./db.js";
+import { openDatabase, openReadOnlyDatabase, loadSqliteVec } from "./db.js";
 import type { Database } from "./db.js";
 import { decisionQuery } from "./query.js";
 import type { DecisionModelOptions } from "./decision-query.js";
@@ -19,6 +19,7 @@ import picomatch from "picomatch";
 import { createHash } from "crypto";
 import { readFileSync, realpathSync, statSync, mkdirSync } from "node:fs";
 import { performance } from "node:perf_hooks";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 // Note: node:path resolve is not imported — we export our own cross-platform resolve()
 import { glob } from "tinyglobby";
 import { qmdHomedir } from "./paths.js";
@@ -1771,10 +1772,13 @@ export async function reindexCollection(
   options?: {
     ignorePatterns?: string[];
     onProgress?: (info: ReindexProgress) => void;
+    /** Files per batch before yielding to the event loop (default 8; 0 disables). */
+    yieldEveryFiles?: number;
   }
 ): Promise<ReindexResult> {
   const db = store.db;
-  if (getStoreCollection(db, collectionName)?.projected) {
+  const initialCollection = getStoreCollection(db, collectionName);
+  if (initialCollection?.projected) {
     return { indexed: 0, updated: 0, unchanged: 0, removed: 0, orphanedCleaned: 0, skipped: 0, skippedFiles: [] };
   }
   const now = new Date().toISOString();
@@ -1799,6 +1803,8 @@ export async function reindexCollection(
   });
 
   const total = files.length;
+  const rawYieldEvery = options?.yieldEveryFiles;
+  const yieldEvery = rawYieldEvery === undefined ? 8 : (Number.isFinite(rawYieldEvery) ? Math.max(0, Math.floor(rawYieldEvery)) : 8);
   let indexed = 0, updated = 0, unchanged = 0, processed = 0;
   const skippedFiles: ReindexSkippedFile[] = [];
   const seenPaths = new Set<string>();
@@ -1807,6 +1813,13 @@ export async function reindexCollection(
   const livePaths = new Set(files.map(f => normalizePathSeparators(f)));
 
   for (const relativeFile of files) {
+    if (processed > 0 && yieldEvery > 0 && processed % yieldEvery === 0) {
+      await yieldToEventLoop();
+      const live = getStoreCollection(db, collectionName);
+      if ((initialCollection && !live) || live?.projected) {
+        return { indexed, updated, unchanged, removed: 0, orphanedCleaned: 0, skipped: skippedFiles.length, skippedFiles };
+      }
+    }
     const filepath = getRealPath(resolve(collectionPath, relativeFile));
     // Store the literal relative path so the filesystem path can always be
     // reconstructed as: resolve(collection.path, storedPath).
@@ -4508,7 +4521,7 @@ type VecMatch = { hash_seq: string; distance: number };
  */
 function knnVecScan(
   db: Database,
-  embedding: number[],
+  embedding: readonly number[],
   k: number,
   model: string,
   fingerprint: string,
@@ -4541,27 +4554,81 @@ function knnVecScan(
   ) as VecMatch[];
 }
 
-export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], llm?: LlamaCpp, trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths): Promise<SearchResult[]> {
+export interface VectorScanOptions {
+  embedding: readonly number[];
+  model: string;
+  limit?: number;
+  collections?: string | readonly string[];
+  allowedPaths?: AllowedDocumentPaths;
+  trace?: VectorSearchTrace;
+}
+
+export interface ReadOnlyVectorScanner {
+  scanVector(options: VectorScanOptions): SearchResult[];
+  close(): void;
+}
+
+/** Open an existing index without initializing or repairing its schema. */
+export function openReadOnlyVectorScanner(dbPath: string): ReadOnlyVectorScanner {
+  const db = openReadOnlyDatabase(dbPath);
+  try {
+    loadSqliteVec(db);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  return {
+    scanVector({ embedding, model, limit = 20, collections, allowedPaths, trace }) {
+      // TEMP allowlists must stay writable. Release the WAL snapshot even on a trace or SQL error.
+      db.exec("BEGIN");
+      try {
+        const scope = vectorScanScope(db, limit, collections, trace);
+        if (!scope) return [];
+        trace?.({ stage: "embedding", durationMs: 0 }); // Already computed by the caller.
+        return scanVectorMatches(db, embedding, model, scope, trace, allowedPaths);
+      } finally {
+        try {
+          db.exec("COMMIT");
+        } catch {
+          // SQLite may have already rolled back on an internal error; preserve the original error.
+        }
+      }
+    },
+    close: () => db.close(),
+  };
+}
+
+function vectorScanScope(db: Database, limit: number, collectionName: CollectionScope, trace?: VectorSearchTrace) {
   const indexCheckStart = performance.now();
   const tableExists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
   trace?.({ stage: "index_check", durationMs: performance.now() - indexCheckStart });
-  if (!tableExists) return [];
+  if (!tableExists) return;
 
   const requestedLimit = Math.max(0, Math.floor(limit));
-  if (requestedLimit === 0) return [];
+  if (requestedLimit === 0) return;
 
   const scopeStart = performance.now();
   const names = scopedCollectionNames(collectionName);
   trace?.({ stage: "scope_resolution", durationMs: performance.now() - scopeStart });
   // An explicit empty allowlist must never broaden into a global search.
-  if (names?.length === 0) return [];
-  const collectionJson = names ? JSON.stringify(names) : undefined;
+  if (names?.length === 0) return;
+  return { names, requestedLimit };
+}
 
+export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], llm?: LlamaCpp, trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths): Promise<SearchResult[]> {
+  const scope = vectorScanScope(db, limit, collectionName, trace);
+  if (!scope) return [];
   const embeddingStart = performance.now();
   const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session, llm);
   trace?.({ stage: "embedding", durationMs: performance.now() - embeddingStart });
   if (!embedding) return [];
+  return withLazyContentVectorMigration(db, () => scanVectorMatches(db, embedding, model, scope, trace, allowedPaths));
+}
 
+function scanVectorMatches(db: Database, embedding: readonly number[], model: string,
+  { names, requestedLimit }: { names?: string[]; requestedLimit: number },
+  trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths): SearchResult[] {
+  const collectionJson = names ? JSON.stringify(names) : undefined;
   const fingerprint = getEmbeddingFingerprint(model, getEmbeddingChunkStrategy(db));
   const allowedPathScope = materializeAllowedPaths(db, allowedPaths);
   let candidateK = Math.min(SQLITE_VEC_MAX_K, Math.max(20, requestedLimit * 4));
@@ -4585,7 +4652,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
         const separator = hash_seq.lastIndexOf("_");
         return [hash_seq.slice(0, separator), Number(hash_seq.slice(separator + 1))];
       }));
-      const docRows = withLazyContentVectorMigration(db, () => db.prepare(`
+      const docRows = db.prepare(`
         SELECT
           cv.hash || '_' || cv.seq AS hash_seq,
           cv.hash,
@@ -4628,7 +4695,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
         display_path: string;
         title: string;
         body: string;
-      }>);
+      }>;
       trace?.({
         stage: "hydration",
         durationMs: performance.now() - hydrationStart,
