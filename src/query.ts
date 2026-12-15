@@ -16,32 +16,58 @@ function queryTerms(query: string): string[] {
   return (meaningful.length ? meaningful : words).slice(0, 64);
 }
 
+/** `text.slice(start, end).replace(/\s/gu, "").length` without allocating. Every `\s`
+ * code point is a single BMP code unit, and surrogate halves are never whitespace. */
+function compactLength(text: string, start = 0, end = text.length): number {
+  let count = 0;
+  for (let i = Math.max(0, start); i < Math.min(end, text.length); i++) {
+    const c = text.charCodeAt(i);
+    if (!(c === 0x20 || (c >= 0x09 && c <= 0x0d) || (c >= 0xa0 && (c === 0xa0 || c === 0x1680
+      || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f
+      || c === 0x205f || c === 0x3000 || c === 0xfeff)))) count++;
+  }
+  return count;
+}
+
 /** Use FTS's actual matches, not a second tokenizer with different semantics.
  * CJK indexing inserts spaces. Whitespace-free offsets let us map its highlights
  * back to complete source chunks without changing the excerpt sent for scoring. */
-function selectLexicalChunk(chunks: { pos: number; text: string }[], body: string,
+export function selectLexicalChunk(chunks: readonly { pos: number; text: string }[], body: string,
   highlighted: string, marker: string, intent?: string): { pos: number; text: string } | undefined {
-  const compactLength = (text: string) => text.replace(/\s/gu, "").length;
+  // Non-empty matches in ascending, non-overlapping compact offsets. An empty
+  // marker delimits nothing (and `indexOf("", from)` would never advance).
   const ranges: { start: number; end: number }[] = [];
   let offset = 0;
-  for (const [i, part] of highlighted.split(marker).entries()) {
-    const end = offset + compactLength(part);
-    if (i % 2 === 1) ranges.push({ start: offset, end });
+  for (let from = 0, i = 0; ; i++) {
+    const next = marker ? highlighted.indexOf(marker, from) : -1;
+    const end = offset + compactLength(highlighted, from, next === -1 ? highlighted.length : next);
+    if (i % 2 === 1 && end > offset) ranges.push({ start: offset, end });
     offset = end;
+    if (next === -1) break;
+    from = next + marker.length;
   }
   const intentTerms = queryTerms(intent ?? "");
-  let sourcePos = 0, compactPos = 0;
-  return chunks.map(chunk => {
-    compactPos += compactLength(body.slice(sourcePos, chunk.pos));
+  let best: { chunk: { pos: number; text: string }; matches: number; intentMatches: number } | undefined;
+  let sourcePos = 0, compactPos = 0, firstRange = 0;
+  for (const chunk of chunks) {
+    compactPos += compactLength(body, sourcePos, chunk.pos);
     sourcePos = chunk.pos;
     const end = compactPos + compactLength(chunk.text);
+    // compactPos never decreases, so ranges ending before it never overlap a later chunk.
+    while (firstRange < ranges.length && ranges[firstRange]!.end <= compactPos) firstRange++;
+    let matches = 0;
     // A boundary cutting through a match must not outrank a chunk containing it whole.
-    const matches = ranges.reduce((sum, range) => sum + Math.max(0,
-      Math.min(end, range.end) - Math.max(compactPos, range.start)) / Math.max(1, range.end - range.start), 0);
-    const lower = chunk.text.toLowerCase();
+    for (let i = firstRange; i < ranges.length && ranges[i]!.start < end; i++) {
+      const range = ranges[i]!;
+      matches += (Math.min(end, range.end) - Math.max(compactPos, range.start)) / (range.end - range.start);
+    }
+    const lower = intentTerms.length ? chunk.text.toLowerCase() : "";
     const intentMatches = intentTerms.filter(term => lower.includes(term)).length;
-    return { chunk, matches, intentMatches };
-  }).sort((a, b) => b.matches - a.matches || b.intentMatches - a.intentMatches || a.chunk.pos - b.chunk.pos)[0]?.chunk;
+    if (!best || (matches - best.matches || intentMatches - best.intentMatches || best.chunk.pos - chunk.pos) > 0) {
+      best = { chunk, matches, intentMatches };
+    }
+  }
+  return best?.chunk;
 }
 
 export type CandidateDiscoveryOptions = Pick<HybridQueryOptions,

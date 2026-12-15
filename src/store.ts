@@ -1760,6 +1760,9 @@ export type ReindexResult = {
   skippedFiles: ReindexSkippedFile[];
 };
 
+/** Upper bound on files written per reindex transaction, independent of yield cadence. */
+const MAX_REINDEX_WRITE_GROUP = 64;
+
 /**
  * Re-index a single collection by scanning the filesystem and updating the database.
  * Pure function — no console output, no db lifecycle management.
@@ -1812,84 +1815,111 @@ export async function reindexCollection(
   // migration so it never adopts a row that still belongs to a live file.
   const livePaths = new Set(files.map(f => normalizePathSeparators(f)));
 
-  for (const relativeFile of files) {
-    if (processed > 0 && yieldEvery > 0 && processed % yieldEvery === 0) {
+  type ReadFile =
+    | { relativeFile: string; skipped: true }
+    | { relativeFile: string; empty: true }
+    | {
+      relativeFile: string; path: string; content: string; hash: string; title: string;
+      createdAt: string; modifiedAt: string;
+    };
+  // Writes commit in bounded groups so a large yield cadence never buffers
+  // thousands of files in one write transaction; groups never straddle a yield.
+  const groupSize = yieldEvery > 0 ? Math.min(yieldEvery, MAX_REINDEX_WRITE_GROUP) : 8;
+  let nextYieldAt = yieldEvery;
+  for (let groupStart = 0; groupStart < files.length;) {
+    if (yieldEvery > 0 && groupStart >= nextYieldAt) {
       await yieldToEventLoop();
-      const live = getStoreCollection(db, collectionName);
-      if ((initialCollection && !live) || live?.projected) {
-        return { indexed, updated, unchanged, removed: 0, orphanedCleaned: 0, skipped: skippedFiles.length, skippedFiles };
+      nextYieldAt = groupStart + yieldEvery;
+    }
+    const groupEnd = Math.min(files.length, groupStart + groupSize, yieldEvery > 0 ? nextYieldAt : Infinity);
+
+    // Read, stat and hash outside SQLite, then apply the group's writes in one transaction.
+    const group: ReadFile[] = [];
+    for (const relativeFile of files.slice(groupStart, groupEnd)) {
+      const filepath = getRealPath(resolve(collectionPath, relativeFile));
+      // Store the literal relative path so the filesystem path can always be
+      // reconstructed as: resolve(collection.path, storedPath).
+      // handelize() is NOT applied at index time — it is display-only.
+      const path = normalizePathSeparators(relativeFile);
+      // Glob `../` segments, absolute patterns, and file symlinks can resolve
+      // outside the collection root. Do not ingest those files, and do not mark
+      // them seen so a previous escaped row is deactivated on this pass.
+      if (!isPathInsideDir(collectionPath, filepath)) {
+        skippedFiles.push({ file: relativeFile, code: "OUTSIDE_COLLECTION" });
+        group.push({ relativeFile, skipped: true });
+        continue;
       }
-    }
-    const filepath = getRealPath(resolve(collectionPath, relativeFile));
-    // Store the literal relative path so the filesystem path can always be
-    // reconstructed as: resolve(collection.path, storedPath).
-    // handelize() is NOT applied at index time — it is display-only.
-    const path = normalizePathSeparators(relativeFile);
-    // Glob `../` segments, absolute patterns, and file symlinks can resolve
-    // outside the collection root. Do not ingest those files, and do not mark
-    // them seen so a previous escaped row is deactivated on this pass.
-    if (!isPathInsideDir(collectionPath, filepath)) {
-      processed++;
-      skippedFiles.push({ file: relativeFile, code: "OUTSIDE_COLLECTION" });
-      options?.onProgress?.({ file: relativeFile, current: processed, total });
-      continue;
-    }
-    seenPaths.add(path);
-
-    let content: string;
-    try {
-      content = readFileSync(filepath, "utf-8");
-    } catch (err) {
-      // Skip files that can't be read (ETIMEDOUT on APFS compressed files,
-      // EAGAIN on iCloud evicted files, EACCES, etc.) instead of aborting
-      // the rest of the collection (#460).
-      processed++;
-      skippedFiles.push({ file: relativeFile, code: fsErrorCode(err) });
-      options?.onProgress?.({ file: relativeFile, current: processed, total });
-      continue;
-    }
-
-    content = normalizeContentForIndex(content, relativeFile);
-
-    if (!content.trim()) {
-      seenPaths.delete(path);
-      processed++;
-      continue;
+      let content: string;
+      try {
+        content = readFileSync(filepath, "utf-8");
+      } catch (err) {
+        // Skip files that can't be read (ETIMEDOUT on APFS compressed files,
+        // EAGAIN on iCloud evicted files, EACCES, etc.) instead of aborting
+        // the rest of the collection (#460). A previously indexed row stays seen.
+        seenPaths.add(path);
+        skippedFiles.push({ file: relativeFile, code: fsErrorCode(err) });
+        group.push({ relativeFile, skipped: true });
+        continue;
+      }
+      content = normalizeContentForIndex(content, relativeFile);
+      if (!content.trim()) {
+        group.push({ relativeFile, empty: true });
+        continue;
+      }
+      // A file removed after the read keeps its content; only its timestamps fall back.
+      let stat: ReturnType<typeof statSync> | undefined;
+      try {
+        stat = statSync(filepath);
+      } catch {
+        stat = undefined;
+      }
+      group.push({
+        relativeFile, path, content,
+        hash: await hashContent(content), title: extractTitle(content, relativeFile),
+        createdAt: stat ? new Date(stat.birthtime).toISOString() : now,
+        modifiedAt: stat ? new Date(stat.mtime).toISOString() : now,
+      });
     }
 
-    const hash = await hashContent(content);
-    const title = extractTitle(content, relativeFile);
-
-    const existing = findOrMigrateLegacyDocument(db, collectionName, path, livePaths);
-
-    if (existing) {
-      if (existing.hash === hash) {
-        if (existing.title !== title) {
-          updateDocumentTitle(db, existing.id, title, now);
-          updated++;
+    const live = getStoreCollection(db, collectionName);
+    if ((initialCollection && !live) || live?.projected) {
+      return { indexed, updated, unchanged, removed: 0, orphanedCleaned: 0, skipped: skippedFiles.length, skippedFiles };
+    }
+    db.transaction(() => {
+      for (const file of group) {
+        if ("skipped" in file || "empty" in file) continue;
+        const { path, content, hash, title, createdAt, modifiedAt } = file;
+        seenPaths.add(path);
+        const existing = findOrMigrateLegacyDocument(db, collectionName, path, livePaths);
+        if (existing) {
+          if (existing.hash === hash) {
+            if (existing.title !== title) {
+              updateDocumentTitle(db, existing.id, title, now);
+              updated++;
+            } else {
+              unchanged++;
+            }
+          } else {
+            insertContent(db, hash, content, now);
+            updateDocument(db, existing.id, title, hash, modifiedAt);
+            bumpCollectionGeneration(db, collectionName, now);
+            updated++;
+          }
         } else {
-          unchanged++;
+          indexed++;
+          insertContent(db, hash, content, now);
+          insertDocument(db, collectionName, path, title, hash, createdAt, modifiedAt);
+          bumpCollectionGeneration(db, collectionName, now);
         }
-      } else {
-        insertContent(db, hash, content, now);
-        const stat = statSync(filepath);
-        updateDocument(db, existing.id, title, hash,
-          stat ? new Date(stat.mtime).toISOString() : now);
-        bumpCollectionGeneration(db, collectionName, now);
-        updated++;
       }
-    } else {
-      indexed++;
-      insertContent(db, hash, content, now);
-      const stat = statSync(filepath);
-      insertDocument(db, collectionName, path, title, hash,
-        stat ? new Date(stat.birthtime).toISOString() : now,
-        stat ? new Date(stat.mtime).toISOString() : now);
-      bumpCollectionGeneration(db, collectionName, now);
-    }
+    }).immediate();
 
-    processed++;
-    options?.onProgress?.({ file: relativeFile, current: processed, total });
+    for (const file of group) {
+      processed++;
+      if ("empty" in file) continue;
+      options?.onProgress?.({ file: file.relativeFile, current: processed, total });
+    }
+    groupStart = groupEnd;
   }
 
   // Deactivate documents that no longer exist
@@ -2435,18 +2465,18 @@ export async function generateEmbeddings(
         try {
           const embeddings = await session.embedBatch(texts, { model });
           if (signal?.aborted) break;
-          for (let i = 0; i < chunkBatch.length; i++) {
-            const chunk = chunkBatch[i]!;
+          const inserted = insertEmbeddings(db, chunkBatch.flatMap((chunk, i) => {
             const embedding = embeddings[i];
-            if (embedding) {
-              if (persistChunk(chunk, embedding.embedding)) {
-                chunksEmbedded++;
-                successesSinceRetry++;
-              }
-              clearFailure(chunk);
-            } else {
-              recordFailure(chunk, "batch embedding returned no vector");
-            }
+            return embedding ? [{
+              hash: chunk.hash, seq: chunk.seq, pos: chunk.pos, embedding: new Float32Array(embedding.embedding),
+              totalChunks: chunk.expectedTotalChunks, chunkLen: chunk.chunkLen,
+            }] : [];
+          }), model, now, fingerprint, true);
+          chunksEmbedded += inserted;
+          successesSinceRetry += inserted;
+          for (const [i, chunk] of chunkBatch.entries()) {
+            if (embeddings[i]) clearFailure(chunk);
+            else recordFailure(chunk, "batch embedding returned no vector");
             batchChunkBytesProcessed += chunk.bytes;
           }
           await retryFailedChunks();
@@ -4515,9 +4545,10 @@ type VecMatch = { hash_seq: string; distance: number };
  * Exact sqlite-vec KNN constrained to active, current-model document chunks.
  *
  * sqlite-vec v0.1.9 recognizes an IN constraint on a vec0 primary key during
- * MATCH. Keeping the relational joins inside the IN subquery avoids the old
+ * MATCH. Keeping the relational filters inside the IN subquery avoids the old
  * direct vec0 JOIN hang while making the collection allowlist part of native
- * KNN rather than an incomplete post-filter.
+ * KNN rather than an incomplete post-filter. EXISTS instead of JOIN + DISTINCT
+ * keeps one row per chunk without a temporary B-tree.
  */
 function knnVecScan(
   db: Database,
@@ -4535,14 +4566,17 @@ function knnVecScan(
     WHERE embedding MATCH ?
       AND k = ?
       AND hash_seq IN (
-        SELECT DISTINCT cv.hash || '_' || cv.seq
+        SELECT cv.hash || '_' || cv.seq
         FROM content_vectors cv
-        JOIN documents d ON d.hash = cv.hash
-        WHERE d.active = 1
-          AND cv.model = ?
+        WHERE cv.model = ?
           AND cv.embed_fingerprint = ?
-          ${collectionJson ? COLLECTION_FILTER : ""}
-          ${scope?.filterSql ?? ""}
+          AND EXISTS (
+            SELECT 1 FROM documents d
+            WHERE d.hash = cv.hash
+              AND d.active = 1
+              ${collectionJson ? COLLECTION_FILTER : ""}
+              ${scope?.filterSql ?? ""}
+          )
       )
   `).all(
     new Float32Array(embedding),
@@ -4552,6 +4586,34 @@ function knnVecScan(
     ...(collectionJson ? [collectionJson] : []),
     ...(scope ? [scope.id] : []),
   ) as VecMatch[];
+}
+
+/** Global KNN without relational filters; hydration re-applies all of them. */
+function knnVecScanUnfiltered(db: Database, embedding: readonly number[], k: number): VecMatch[] {
+  return db.prepare(`SELECT hash_seq, distance FROM vectors_vec WHERE embedding MATCH ? AND k = ?`)
+    .all(new Float32Array(embedding), Math.max(1, Math.min(SQLITE_VEC_MAX_K, k))) as VecMatch[];
+}
+
+/**
+ * Whether unfiltered KNN is likely to hydrate densely: at least half of all
+ * vectors carry the current model/fingerprint, and the scope (if any) holds at
+ * least half of all active documents. Both counts read indexes only, so this
+ * stays far cheaper than one brute-force KNN pass.
+ */
+function unfilteredKnnLikelyDense(db: Database, model: string, fingerprint: string,
+  collectionJson: string | undefined): boolean {
+  const vectors = db.prepare(`
+    SELECT
+      (SELECT count(*) FROM content_vectors) AS total,
+      (SELECT count(*) FROM content_vectors WHERE model = ? AND embed_fingerprint = ?) AS current
+  `).get<{ total: number; current: number }>(model, fingerprint)!;
+  if (vectors.current * 2 < vectors.total) return false;
+  if (collectionJson === undefined) return true;
+  const documents = db.prepare(`
+    SELECT count(*) AS total, coalesce(sum(collection IN (SELECT value FROM json_each(?))), 0) AS scoped
+    FROM documents WHERE active = 1
+  `).get<{ total: number; scoped: number }>(collectionJson)!;
+  return documents.scoped * 2 >= documents.total;
 }
 
 export interface VectorScanOptions {
@@ -4622,7 +4684,9 @@ export async function searchVec(db: Database, query: string, model: string, limi
   const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session, llm);
   trace?.({ stage: "embedding", durationMs: performance.now() - embeddingStart });
   if (!embedding) return [];
-  return withLazyContentVectorMigration(db, () => scanVectorMatches(db, embedding, model, scope, trace, allowedPaths));
+  // Ranks, hydrated rows and winning bodies come from one snapshot.
+  return withLazyContentVectorMigration(db,
+    () => db.transaction(() => scanVectorMatches(db, embedding, model, scope, trace, allowedPaths))());
 }
 
 function scanVectorMatches(db: Database, embedding: readonly number[], model: string,
@@ -4633,11 +4697,16 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
   const allowedPathScope = materializeAllowedPaths(db, allowedPaths);
   let candidateK = Math.min(SQLITE_VEC_MAX_K, Math.max(20, requestedLimit * 4));
   let attempt = 1;
+  // Scoped KNN pays off when most vectors are stale or out of scope; hydration filters either way.
+  let scopedKnn = allowedPathScope !== undefined
+    || !unfilteredKnnLikelyDense(db, model, fingerprint, collectionJson);
 
   try {
     while (true) {
       const vectorScanStart = performance.now();
-      const vecResults = knnVecScan(db, embedding, candidateK, model, fingerprint, collectionJson, allowedPathScope);
+      const vecResults = scopedKnn
+        ? knnVecScan(db, embedding, candidateK, model, fingerprint, collectionJson, allowedPathScope)
+        : knnVecScanUnfiltered(db, embedding, candidateK);
       trace?.({
         stage: "vector_scan_knn",
         durationMs: performance.now() - vectorScanStart,
@@ -4664,13 +4733,11 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
           d.path,
           'qmd://' || d.collection || '/' || d.path AS filepath,
           d.collection || '/' || d.path AS display_path,
-          d.title,
-          content.doc AS body
+          d.title
         FROM json_each(?) AS k
         CROSS JOIN content_vectors cv ON cv.hash = json_extract(k.value, '$[0]')
           AND cv.seq = json_extract(k.value, '$[1]')
         CROSS JOIN documents d ON d.hash = cv.hash
-        CROSS JOIN content ON content.hash = d.hash
         WHERE d.active = 1
           AND cv.model = ?
           AND cv.embed_fingerprint = ?
@@ -4694,7 +4761,6 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
         filepath: string;
         display_path: string;
         title: string;
-        body: string;
       }>;
       trace?.({
         stage: "hydration",
@@ -4738,9 +4804,19 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
         }
       }
 
-      const results = Array.from(byHash.values())
-        .sort((a, b) => a.bestDist - b.bestDist || a.bestChunk.hash.localeCompare(b.bestChunk.hash))
-        .map(({ bestChunk, bestDist, paths }) => {
+      const done = byHash.size >= requestedLimit || vecResults.length < candidateK
+        || (candidateK === SQLITE_VEC_MAX_K && scopedKnn);
+      let results: SearchResult[] | undefined;
+      if (done) {
+        const winners = Array.from(byHash.values())
+          .sort((a, b) => a.bestDist - b.bestDist || a.bestChunk.hash.localeCompare(b.bestChunk.hash))
+          .slice(0, requestedLimit);
+        const bodies = new Map(db.prepare(`SELECT hash, doc FROM content WHERE hash IN (SELECT value FROM json_each(?))`)
+          .all<{ hash: string; doc: string }>(JSON.stringify(winners.map(winner => winner.bestChunk.hash)))
+          .map(row => [row.hash, row.doc]));
+        results = winners.flatMap(({ bestChunk, bestDist, paths }) => {
+          const body = bodies.get(bestChunk.hash);
+          if (body === undefined) return [];
           const orderedPaths = Array.from(paths.values()).sort(pathOrder);
           const primary = orderedPaths[0] ?? bestChunk;
           const aliases = orderedPaths.slice(1).map(row => ({
@@ -4749,7 +4825,7 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
             title: row.title,
             collectionName: row.collection,
           }));
-          return {
+          return [{
             filepath: primary.filepath,
             displayPath: primary.display_path,
             title: primary.title,
@@ -4757,8 +4833,8 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
             docid: getDocid(bestChunk.hash),
             collectionName: primary.collection,
             modifiedAt: "",  // Not available in vec query
-            bodyLength: bestChunk.body.length,
-            body: bestChunk.body,
+            bodyLength: body.length,
+            body,
             context: getContextForFile(db, primary.filepath),
             score: 1 - bestDist,
             source: "vec" as const,
@@ -4770,24 +4846,26 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
               seq: bestChunk.seq, embedFingerprint: bestChunk.embed_fingerprint,
             },
             ...(aliases.length > 0 ? { aliases } : {}),
-          } satisfies SearchResult;
+          } satisfies SearchResult];
         });
+      }
       trace?.({
         stage: "result_mapping",
         durationMs: performance.now() - resultMappingStart,
         attempt,
         candidateK,
       });
+      if (results) return results;
 
-      if (
-        results.length >= requestedLimit
-        || vecResults.length < candidateK
-        || candidateK === SQLITE_VEC_MAX_K
-      ) {
-        return results.slice(0, requestedLimit);
+      // A full unfiltered page that hydrated sparsely is mostly stale or out-of-scope
+      // vectors; doubling k would just rescan them. Scoped KNN only returns usable
+      // chunks, so switch at the current k instead of climbing to the maximum (#791/#803).
+      const hydratedChunks = new Set(docRows.map(row => row.hash_seq)).size;
+      if (!scopedKnn && (hydratedChunks * 4 < vecResults.length || candidateK === SQLITE_VEC_MAX_K)) {
+        scopedKnn = true;
+      } else {
+        candidateK = Math.min(SQLITE_VEC_MAX_K, candidateK * 2);
       }
-
-      candidateK = Math.min(SQLITE_VEC_MAX_K, candidateK * 2);
       attempt++;
     }
   } finally {
@@ -4902,16 +4980,65 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
   });
 }
 
+type EmbeddingRow = {
+  hash: string;
+  seq: number;
+  pos: number;
+  embedding: Float32Array;
+  totalChunks: number;
+  chunkLen: number;
+};
+
 /**
- * Insert a single embedding into both content_vectors and vectors_vec tables.
- * The hash_seq key is formatted as "hash_seq" for the vectors_vec table.
+ * Insert embeddings into both content_vectors and vectors_vec in one IMMEDIATE
+ * transaction. The hash_seq key is formatted as "hash_seq" for vectors_vec.
+ * Returns the number of rows written.
  *
  * content_vectors is inserted first so that getHashesForEmbedding (which checks
  * only content_vectors) won't re-select the hash on a crash between the two inserts.
  *
  * vectors_vec uses DELETE + INSERT instead of INSERT OR REPLACE because sqlite-vec's
- * vec0 virtual tables silently ignore the OR REPLACE conflict clause.
+ * vec0 virtual tables silently ignore the OR REPLACE conflict clause (#598).
  */
+function insertEmbeddings(
+  db: Database,
+  rows: readonly EmbeddingRow[],
+  model: string,
+  embeddedAt: string,
+  fingerprint: string,
+  requireActiveDocument: boolean,
+): number {
+  if (rows.length === 0) return 0;
+  return withLazyContentVectorMigration(db, () => db.transaction(() => {
+    const activeStmt = db.prepare("SELECT 1 FROM documents WHERE hash = ? AND active = 1 LIMIT 1");
+    const insertContentVectorStmt = db.prepare(`INSERT OR REPLACE INTO content_vectors (hash, seq, pos, chunk_len, model, embed_fingerprint, total_chunks, embedded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    const deleteVecStmt = db.prepare(`DELETE FROM vectors_vec WHERE hash_seq = ?`);
+    const insertVecStmt = db.prepare(`INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`);
+    const activeByHash = new Map<string, boolean>();
+    let inserted = 0;
+    for (const row of rows) {
+      // Model inference runs outside SQLite. A sync may retract the last owner
+      // of this hash in the meantime; never recreate its orphaned vector.
+      if (requireActiveDocument) {
+        let active = activeByHash.get(row.hash);
+        if (active === undefined) {
+          active = activeStmt.get(row.hash) !== undefined;
+          activeByHash.set(row.hash, active);
+        }
+        if (!active) continue;
+      }
+      // Completion metadata and vector data must commit (or roll back) together.
+      const hashSeq = `${row.hash}_${row.seq}`;
+      insertContentVectorStmt.run(row.hash, row.seq, row.pos, row.chunkLen, model, fingerprint, row.totalChunks, embeddedAt);
+      deleteVecStmt.run(hashSeq);
+      insertVecStmt.run(hashSeq, row.embedding);
+      inserted++;
+    }
+    return inserted;
+  }).immediate());
+}
+
+/** Insert a single embedding; see insertEmbeddings. */
 export function insertEmbedding(
   db: Database,
   hash: string,
@@ -4925,25 +5052,8 @@ export function insertEmbedding(
   chunkLen: number = 0,
   requireActiveDocument = false,
 ): boolean {
-  const hashSeq = `${hash}_${seq}`;
-
-  return withLazyContentVectorMigration(db, () => db.transaction(() => {
-    // Model inference runs outside SQLite. A sync may retract the last owner
-    // of this hash in the meantime; never recreate its orphaned vector.
-    if (requireActiveDocument && !db.prepare("SELECT 1 FROM documents WHERE hash = ? AND active = 1 LIMIT 1").get(hash)) {
-      return false;
-    }
-    // Completion metadata and vector data must commit (or roll back) together.
-    const insertContentVectorStmt = db.prepare(`INSERT OR REPLACE INTO content_vectors (hash, seq, pos, chunk_len, model, embed_fingerprint, total_chunks, embedded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-    insertContentVectorStmt.run(hash, seq, pos, chunkLen, model, fingerprint, totalChunks, embeddedAt);
-
-    // vec0 virtual tables don't support OR REPLACE — use DELETE + INSERT
-    const deleteVecStmt = db.prepare(`DELETE FROM vectors_vec WHERE hash_seq = ?`);
-    const insertVecStmt = db.prepare(`INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`);
-    deleteVecStmt.run(hashSeq);
-    insertVecStmt.run(hashSeq, embedding);
-    return true;
-  }).immediate());
+  return insertEmbeddings(db, [{ hash, seq, pos, embedding, totalChunks, chunkLen }],
+    model, embeddedAt, fingerprint, requireActiveDocument) === 1;
 }
 
 function removeIncompleteEmbeddings(db: Database, expectedChunksByHash: Map<string, number>, model: string): number {

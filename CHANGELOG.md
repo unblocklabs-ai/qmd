@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Performance
+
+- Defer document body hydration in `scanVectorMatches` to the final winners only, reading ranks, rows and bodies from one snapshot.
+- Run vector KNN unfiltered first when most vectors are current-model/fingerprint and in scope, and switch to scoped KNN as soon as an unfiltered page hydrates sparsely (stale fingerprints or out-of-scope collections) instead of doubling `k` to the maximum. Scoped KNN now filters with `EXISTS` instead of `JOIN` + `DISTINCT`.
+- Make `selectLexicalChunk` linear with a two-pointer sweep over match ranges and allocation-free whitespace counting; an empty marker can no longer loop.
+- Batch `insertEmbeddings` per embedding batch in one transaction, and commit `reindexCollection` writes in groups of at most 64 files (aligned to `yieldEveryFiles`) with file reads, stats and hashing kept outside the write lock.
+
 ## [3.4.0] - 2026-12-08
 
 ### Features

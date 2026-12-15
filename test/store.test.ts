@@ -52,6 +52,7 @@ import {
   isDocid,
   syncConfigToDb,
   reindexCollection,
+  deleteStoreCollection,
   resolveVirtualPath,
   insertContent,
   insertDocument,
@@ -2861,6 +2862,64 @@ describe("Reindex Collection", () => {
     }
   });
 
+  test("bounds write transactions independently of a large yield cadence", async () => {
+    const store = await createTestStore();
+    const collectionPath = join(testDir, `groups-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    await mkdir(collectionPath, { recursive: true });
+    for (let i = 0; i < 130; i++) await writeFile(join(collectionPath, `f${String(i).padStart(3, "0")}.md`), `# F${i}\n\nbody ${i}\n`);
+    const transaction = vi.spyOn(store.db, "transaction");
+    try {
+      let processed = 0;
+      let heartbeatAt = 0;
+      const result = await reindexCollection(store, collectionPath, "**/*.md", "docs", {
+        yieldEveryFiles: 100,
+        onProgress: ({ current }) => {
+          processed = current;
+          if (current === 1) setImmediate(() => { heartbeatAt = processed; });
+        },
+      });
+      expect(result.indexed).toBe(130);
+      // Groups of at most 64 that end on the yield boundary: [0,64) [64,100) | [100,130).
+      expect(transaction).toHaveBeenCalledTimes(3);
+      expect(heartbeatAt).toBe(100);
+    } finally {
+      transaction.mockRestore();
+      await rm(collectionPath, { recursive: true, force: true });
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("keeps skipped files recorded before a collection is removed mid-run", async () => {
+    const store = await createTestStore();
+    const collectionPath = join(testDir, `removed-mid-run-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    await mkdir(collectionPath, { recursive: true });
+    const badPath = join(collectionPath, "bad.md");
+    await writeFile(join(collectionPath, "good.md"), "# Good\n\nreadable body\n");
+    await writeFile(badPath, "# Bad\n\nunreadable body\n");
+    await chmod(badPath, 0o000);
+    syncConfigToDb(store.db, { collections: { docs: { path: collectionPath, pattern: "**/*.md" } } });
+    try {
+      try {
+        await readFile(badPath, "utf-8");
+        return; // Windows / root: mode bits are not enforced, so this repro cannot run.
+      } catch { /* unreadable, as intended */ }
+
+      // One file per group; the collection disappears after the first commits, so
+      // the second group is read (and possibly skipped) but never written.
+      const result = await reindexCollection(store, collectionPath, "**/*.md", "docs", {
+        yieldEveryFiles: 1,
+        onProgress: () => { deleteStoreCollection(store.db, "docs"); },
+      });
+      expect(result.skipped).toBe(1);
+      expect(result.skippedFiles).toHaveLength(1);
+      expect(result.skippedFiles[0]!.file).toBe("bad.md");
+    } finally {
+      try { await chmod(badPath, 0o644); } catch { /* already restored / missing */ }
+      await rm(collectionPath, { recursive: true, force: true });
+      await cleanupTestDb(store);
+    }
+  });
+
   test("resolveVirtualPath refuses .. segments that leave the collection", async () => {
     const store = await createTestStore();
     const collectionPath = join(testDir, `vp-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -3666,6 +3725,105 @@ describe("Vector Search collection filter", () => {
     expect(unfiltered).toHaveLength(3);
     expect(unfiltered.every((r) => r.collectionName === large)).toBe(true);
     expect(unfilteredStages).toContain("vector_scan_knn");
+
+    await cleanupTestDb(store);
+  });
+
+  test("searchVec switches to scoped KNN after one sparse unfiltered page of out-of-scope chunks", async () => {
+    const store = await createTestStore();
+    const majority = await createTestCollection({ name: "majority", pwd: "/test/majority" });
+    const crowd = await createTestCollection({ name: "crowd", pwd: "/test/crowd" });
+    const model = "test-model";
+    const fingerprint = getEmbeddingFingerprint(model);
+    const now = new Date().toISOString();
+    store.ensureVecTable(2);
+    const insertChunk = store.db.prepare(`
+      INSERT INTO content_vectors (hash, seq, pos, chunk_len, model, embed_fingerprint, embedded_at)
+      VALUES (?, ?, 0, 1, ?, ?, ?)
+    `);
+    const insertVector = store.db.prepare("INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)");
+    store.db.transaction(() => {
+      // Two of three active documents are in scope, so the unfiltered fast path runs first.
+      for (const [collection, hash, chunks, vector] of [
+        [crowd, "crowded", 4100, [1, 0]],
+        [majority, "target-a", 1, [0, 1]],
+        [majority, "target-b", 1, [0.1, 1]],
+      ] as const) {
+        insertContent(store.db, hash, hash, now);
+        insertDocument(store.db, collection, `${hash}.md`, hash, hash, now, now);
+        for (let seq = 0; seq < chunks; seq++) {
+          insertChunk.run(hash, seq, model, fingerprint, now);
+          insertVector.run(`${hash}_${seq}`, new Float32Array(vector));
+        }
+      }
+    })();
+
+    const candidateKs: Array<number | undefined> = [];
+    const results = await store.searchVec("ignored — embedding precomputed", model, 2, majority, undefined, [1, 0],
+      timing => { if (timing.stage === "vector_scan_knn") candidateKs.push(timing.candidateK); });
+
+    expect(results.map(result => result.hash)).toEqual(["target-b", "target-a"]);
+    // One unfiltered page hydrates nothing; the next attempt is scoped at the same k.
+    expect(candidateKs).toEqual([20, 20]);
+
+    await cleanupTestDb(store);
+  });
+
+  async function seedStaleFingerprintStore(staleChunks: number, fillerChunks: number) {
+    const store = await createTestStore();
+    const docs = await createTestCollection({ name: "docs", pwd: "/test/docs" });
+    const model = "test-model";
+    const fingerprint = getEmbeddingFingerprint(model);
+    const now = new Date().toISOString();
+    store.ensureVecTable(2);
+    const insertChunk = store.db.prepare(`
+      INSERT INTO content_vectors (hash, seq, pos, chunk_len, model, embed_fingerprint, embedded_at)
+      VALUES (?, ?, 0, 1, ?, ?, ?)
+    `);
+    const insertVector = store.db.prepare("INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)");
+    store.db.transaction(() => {
+      // Stale vectors sit nearest the query, so an unfiltered KNN page is all stale.
+      for (const [hash, chunks, vector, chunkFingerprint] of [
+        ["stale", staleChunks, [1, 0], "stale-fingerprint"],
+        ["filler", fillerChunks, [-1, 0], fingerprint],
+        ["target-a", 1, [0, 1], fingerprint],
+        ["target-b", 1, [0.1, 1], fingerprint],
+      ] as const) {
+        insertContent(store.db, hash, hash, now);
+        insertDocument(store.db, docs, `${hash}.md`, hash, hash, now, now);
+        for (let seq = 0; seq < chunks; seq++) {
+          insertChunk.run(hash, seq, model, chunkFingerprint, now);
+          insertVector.run(`${hash}_${seq}`, new Float32Array(vector));
+        }
+      }
+    })();
+    return { store, model };
+  }
+
+  async function searchVecCandidateKs(store: Store, model: string) {
+    const candidateKs: Array<number | undefined> = [];
+    const results = await store.searchVec("ignored — embedding precomputed", model, 2, undefined, undefined, [1, 0],
+      timing => { if (timing.stage === "vector_scan_knn") candidateKs.push(timing.candidateK); });
+    return { hashes: results.map(result => result.hash), candidateKs };
+  }
+
+  test("searchVec starts with scoped KNN when most vectors carry a stale fingerprint", async () => {
+    const { store, model } = await seedStaleFingerprintStore(4100, 0);
+    const { hashes, candidateKs } = await searchVecCandidateKs(store, model);
+
+    expect(hashes).toEqual(["target-b", "target-a"]);
+    expect(candidateKs).toEqual([20]);
+
+    await cleanupTestDb(store);
+  });
+
+  test("searchVec switches to scoped KNN when a stale-fingerprint cluster crowds the unfiltered page", async () => {
+    // Current vectors are the majority (42 of 72), so the unfiltered fast path runs first.
+    const { store, model } = await seedStaleFingerprintStore(30, 40);
+    const { hashes, candidateKs } = await searchVecCandidateKs(store, model);
+
+    expect(hashes).toEqual(["target-b", "target-a"]);
+    expect(candidateKs).toEqual([20, 20]);
 
     await cleanupTestDb(store);
   });
