@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [3.4.1] - 2026-12-15
+
 ### Performance
 
 - Defer document body hydration in `scanVectorMatches` to the final winners only, reading ranks, rows and bodies from one snapshot.
