@@ -219,8 +219,8 @@ async function createMcpServer(store: QMDStore, inflight?: InflightGate): Promis
         lookup = lookup.slice(0, -rangeMatch[0].length);
       } else {
         const colonMatch = lookup.match(/:(\d+)$/);
-        if (colonMatch && colonMatch[1] && parsedFromLine === undefined) {
-          parsedFromLine = parseInt(colonMatch[1], 10);
+        if (colonMatch && colonMatch[1]) {
+          if (parsedFromLine === undefined) parsedFromLine = parseInt(colonMatch[1], 10);
           lookup = lookup.slice(0, -colonMatch[0].length);
         }
       }

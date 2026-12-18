@@ -1537,7 +1537,7 @@ export function deleteStoreCollection(db: Database, name: string): boolean {
   return result.changes > 0;
 }
 
-export function renameStoreCollection(db: Database, oldName: string, newName: string): boolean {
+function renameStoreCollection(db: Database, oldName: string, newName: string): boolean {
   // Check target doesn't exist
   const existing = db.prepare(`SELECT name FROM store_collections WHERE name = ?`).get(newName) as { name: string } | null | undefined;
   if (existing != null) {
@@ -4032,36 +4032,45 @@ export function listCollections(db: Database): { name: string; pwd: string; glob
  * Remove a collection and clean up its documents.
  * Uses collections.ts to remove from YAML config and cleans up database.
  */
-export function removeCollection(db: Database, collectionName: string): { deletedDocs: number; cleanedHashes: number } {
-  // Delete documents from database
-  const docResult = db.prepare(`DELETE FROM documents WHERE collection = ?`).run(collectionName);
-
-  // Clean up orphaned content hashes
-  const cleanupResult = db.prepare(`
-    DELETE FROM content
-    WHERE hash NOT IN (SELECT DISTINCT hash FROM documents WHERE active = 1)
-  `).run();
-
-  // Remove from store_collections
-  deleteStoreCollection(db, collectionName);
-
-  return {
-    deletedDocs: docResult.changes,
-    cleanedHashes: cleanupResult.changes
-  };
+export function removeCollection(db: Database, collectionName: string): { deletedDocs: number; cleanedHashes: number; removed: boolean } {
+  return db.transaction(() => {
+    const docResult = db.prepare(`DELETE FROM documents WHERE collection = ?`).run(collectionName);
+    const cleanedHashes = cleanupOrphanedContent(db);
+    const removed = deleteStoreCollection(db, collectionName);
+    if (docResult.changes > 0) {
+      bumpCollectionGeneration(db, collectionName, new Date().toISOString());
+    }
+    return { deletedDocs: docResult.changes, cleanedHashes, removed };
+  }).immediate();
 }
 
 /**
  * Rename a collection.
- * Updates both YAML config and database documents table.
+ * Updates both store_collections and database documents table atomically.
  */
-export function renameCollection(db: Database, oldName: string, newName: string): void {
-  // Update all documents with the new collection name in database
-  db.prepare(`UPDATE documents SET collection = ? WHERE collection = ?`)
-    .run(newName, oldName);
-
-  // Rename in store_collections
-  renameStoreCollection(db, oldName, newName);
+export function renameCollection(db: Database, oldName: string, newName: string): boolean {
+  return db.transaction(() => {
+    const renamed = renameStoreCollection(db, oldName, newName);
+    if (renamed) {
+      const orphan = db.prepare(`SELECT 1 FROM documents WHERE collection = ? LIMIT 1`).get(newName);
+      if (orphan != null) {
+        throw new Error(`Collection '${newName}' already has indexed documents`);
+      }
+      const updated = db.prepare(`UPDATE documents SET collection = ? WHERE collection = ?`).run(newName, oldName);
+      if (updated.changes > 0) {
+        // The documents_au trigger writes raw un-normalized FTS rows; rebuild active docs to preserve CJK indexing.
+        const activeIds = db.prepare(`SELECT id FROM documents WHERE collection = ? AND active = 1`)
+          .all<{ id: number }>(newName);
+        for (const { id } of activeIds) {
+          rebuildDocumentFTS(db, id);
+        }
+        const now = new Date().toISOString();
+        bumpCollectionGeneration(db, oldName, now);
+        bumpCollectionGeneration(db, newName, now);
+      }
+    }
+    return renamed;
+  }).immediate();
 }
 
 // =============================================================================

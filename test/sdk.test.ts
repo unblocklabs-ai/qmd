@@ -500,10 +500,70 @@ describe("collection management", () => {
   });
 
   test("renameCollection throws if target exists", async () => {
-    await store.addCollection("a", { path: docsDir, pattern: "**/*.md" });
-    await store.addCollection("b", { path: notesDir, pattern: "**/*.md" });
+    await store.addCollection("a", { path: docsDir, pattern: "**/*.md", projected: true });
+    await store.addCollection("b", { path: notesDir, pattern: "**/*.md", projected: true });
+    await store.upsertDocument("a", "keep.md", "stays in a");
 
     await expect(store.renameCollection("a", "b")).rejects.toThrow("already exists");
+    const row = store.internal.db
+      .prepare("SELECT collection FROM documents WHERE path = 'keep.md'")
+      .get() as { collection: string } | undefined;
+    expect(row?.collection).toBe("a");
+  });
+
+  test("removeCollection deletes its documents and preserves inactive tombstones in other collections", async () => {
+    await store.addCollection("drop", { path: docsDir, pattern: "**/*.md", projected: true });
+    await store.addCollection("keep", { path: notesDir, pattern: "**/*.md", projected: true });
+    await store.upsertDocument("drop", "gone.md", "only in drop");
+    await store.upsertDocument("keep", "tomb.md", "soft-deleted tombstone");
+    await store.retractDocument("keep", "tomb.md");
+
+    const dropGenBefore = await store.getCollectionGeneration("drop");
+    expect(await store.removeCollection("drop")).toBe(true);
+    expect(await store.getCollectionGeneration("drop")).toBeGreaterThan(dropGenBefore);
+    const dropDocs = store.internal.db
+      .prepare("SELECT COUNT(*) AS n FROM documents WHERE collection = 'drop'")
+      .get() as { n: number };
+    expect(dropDocs.n).toBe(0);
+    const tombDocs = store.internal.db
+      .prepare("SELECT COUNT(*) AS n FROM documents WHERE collection = 'keep' AND path = 'tomb.md' AND active = 0")
+      .get() as { n: number };
+    expect(tombDocs.n).toBe(1);
+  });
+
+  test("renameCollection updates indexed docs, preserves CJK search, and bumps generations", async () => {
+    await store.addCollection("old-docs", { path: docsDir, pattern: "**/*.md", projected: true });
+    await store.upsertDocument("old-docs", "moved.md", "hello moved 東京会議の記録");
+    const oldGenBefore = await store.getCollectionGeneration("old-docs");
+    const newGenBefore = await store.getCollectionGeneration("new-docs");
+    expect((await store.searchLex("東京会議", { collection: "old-docs" })).length).toBe(1);
+
+    expect(await store.renameCollection("old-docs", "new-docs")).toBe(true);
+    const rows = store.internal.db
+      .prepare("SELECT collection FROM documents WHERE path = 'moved.md'")
+      .all() as { collection: string }[];
+    expect(rows).toEqual([{ collection: "new-docs" }]);
+    expect((await store.searchLex("東京会議", { collection: "new-docs" })).length).toBe(1);
+    expect(await store.getCollectionGeneration("old-docs")).toBeGreaterThan(oldGenBefore);
+    expect(await store.getCollectionGeneration("new-docs")).toBeGreaterThan(newGenBefore);
+  });
+
+  test("renameCollection rejects destination with legacy orphan documents and rolls back", async () => {
+    await store.addCollection("src-coll", { path: docsDir, pattern: "**/*.md", projected: true });
+    await store.addCollection("ghost-coll", { path: notesDir, pattern: "**/*.md", projected: true });
+    await store.upsertDocument("src-coll", "a.md", "from src");
+    await store.upsertDocument("ghost-coll", "orphan.md", "from legacy ghost");
+    // Simulate legacy SDK removal that dropped store_collections without deleting documents.
+    store.internal.db.prepare("DELETE FROM store_collections WHERE name = 'ghost-coll'").run();
+
+    await expect(store.renameCollection("src-coll", "ghost-coll")).rejects.toThrow("already has indexed documents");
+    const names = (await store.listCollections()).map(c => c.name);
+    expect(names).toContain("src-coll");
+    expect(names).not.toContain("ghost-coll");
+    const doc = store.internal.db
+      .prepare("SELECT collection FROM documents WHERE path = 'a.md'")
+      .get() as { collection: string } | undefined;
+    expect(doc?.collection).toBe("src-coll");
   });
 
   test("listCollections returns empty array for empty config", async () => {

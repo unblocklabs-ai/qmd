@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [3.4.2] - 2026-12-18
+
+### Fixes
+
+- Make `removeCollection` and `renameCollection` atomic (`IMMEDIATE` transactions), wire SDK `store.removeCollection`/`renameCollection` through them, preserve inactive tombstones via `cleanupOrphanedContent`, rebuild active CJK-normalized FTS rows on rename, bump `collection_generations`, and reject renaming onto destinations with legacy orphan documents.
+- Strip `:line` suffixes in MCP `get` even when `fromLine` is explicitly supplied.
+
 ## [3.4.1] - 2026-12-15
 
 ### Performance

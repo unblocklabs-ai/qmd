@@ -38,8 +38,8 @@ import {
   getStoreGlobalContext,
   getStoreContexts,
   upsertStoreCollection,
-  deleteStoreCollection,
-  renameStoreCollection,
+  removeCollection as storeRemoveCollection,
+  renameCollection as storeRenameCollection,
   updateStoreContext,
   removeStoreContext,
   setStoreGlobalContext,
@@ -533,14 +533,14 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
       if (configAccess) putCollection(name, collection, configAccess);
     },
     removeCollection: async (name) => {
-      const result = deleteStoreCollection(db, name);
+      const { removed } = storeRemoveCollection(db, name);
       if (configAccess) collectionsRemoveCollection(name, configAccess);
-      return result;
+      return removed;
     },
     renameCollection: async (oldName, newName) => {
-      const result = renameStoreCollection(db, oldName, newName);
+      const renamed = storeRenameCollection(db, oldName, newName);
       if (configAccess) collectionsRenameCollection(oldName, newName, configAccess);
-      return result;
+      return renamed;
     },
     listCollections: async () => storeListCollections(db),
     getDefaultCollectionNames: async () => {
