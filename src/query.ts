@@ -190,6 +190,7 @@ export async function decisionQuery(store: Store, query: string, options: Hybrid
     if (existing) {
       if (!existing.methods.includes(method)) existing.methods.push(method);
       existing.retrievalScore = Math.max(existing.retrievalScore, retrievalScore);
+      if (!existing.modifiedAt && hit.modifiedAt) existing.modifiedAt = hit.modifiedAt;
       // Equal excerpt text can occur at different offsets. Only enrich the retained span.
       const previous = existing.ref;
       const incoming = hit.ref;

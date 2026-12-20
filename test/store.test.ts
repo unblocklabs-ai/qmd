@@ -2004,8 +2004,7 @@ describe("Document Retrieval", () => {
       if ("error" in result) {
         expect(result.error).toBe("not_found");
         if (result.error === "not_found") {
-          // Levenshtein distance of 1 should be found with maxDistance 3
-          expect(result.similarFiles.length).toBeGreaterThanOrEqual(0); // May or may not find depending on distance calc
+          expect(result.similarFiles).toContain("similar.md");
         }
       }
 
@@ -4051,7 +4050,96 @@ describe("Vector Search collection filter", () => {
     await cleanupTestDb(store);
   });
 
-  test("searchVec keeps inactive and unauthorized documents outside native KNN", async () => {
+  test("searchVec defers body hydration to winning documents and avoids TEMP B-TREE FOR DISTINCT in scoped KNN", async () => {
+    const store = await createTestStore();
+    const collection = await createTestCollection({ name: "memory", pwd: "/test/memory" });
+    const dims = 8;
+    const model = "test-model";
+    const fingerprint = getEmbeddingFingerprint(model);
+    const now = new Date().toISOString();
+    const bigBody = "A".repeat(16_384);
+    const smallBody = "far";
+    store.ensureVecTable(dims);
+
+    await insertTestDocument(store.db, collection, {
+      name: "large",
+      hash: "large-doc",
+      body: bigBody,
+      displayPath: "large.md",
+    });
+    await insertTestDocument(store.db, collection, {
+      name: "small",
+      hash: "small-doc",
+      body: smallBody,
+      displayPath: "small.md",
+    });
+    const insertChunk = store.db.prepare(`
+      INSERT INTO content_vectors
+        (hash, seq, pos, chunk_len, model, embed_fingerprint, total_chunks, embedded_at)
+      VALUES (?, ?, ?, 1, ?, ?, ?, ?)
+    `);
+    const insertVector = store.db.prepare(`INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`);
+    for (let seq = 0; seq < 25; seq++) {
+      insertChunk.run("large-doc", seq, seq, model, fingerprint, 25, now);
+      insertVector.run(`large-doc_${seq}`, new Float32Array([1, 0, 0, 0, 0, 0, 0, 0]));
+    }
+    insertChunk.run("small-doc", 0, 0, model, fingerprint, 1, now);
+    insertVector.run("small-doc_0", new Float32Array([0.8, 0.2, 0, 0, 0, 0, 0, 0]));
+
+    const origPrepare = store.db.prepare.bind(store.db);
+    let hydratedBodyBytes = 0;
+    const scopedKnnPlans: string[][] = [];
+    const prepareSpy = vi.spyOn(store.db, "prepare").mockImplementation(sql => {
+      const stmt = origPrepare(sql);
+      if (!(/\bFROM vectors_vec\b/i.test(sql) || /\b(?:FROM|JOIN)\s+content\b/i.test(sql))) return stmt;
+      return {
+        ...stmt,
+        get: stmt.get.bind(stmt),
+        run: stmt.run.bind(stmt),
+        all<T>(...params: Parameters<typeof stmt.all>) {
+          if (/\bFROM vectors_vec\b/i.test(sql) && /\bhash_seq IN\b/i.test(sql)) {
+            const explain = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+            try {
+              scopedKnnPlans.push(explain.all<{ detail: string }>(...params).map(r => r.detail));
+            } finally {
+              if ("finalize" in explain && typeof explain.finalize === "function") explain.finalize();
+            }
+          }
+          const rows = stmt.all<T>(...params);
+          for (const row of rows as Array<Record<string, unknown>>) {
+            if (typeof row?.doc === "string") hydratedBodyBytes += row.doc.length;
+            if (typeof row?.body === "string") hydratedBodyBytes += row.body.length;
+          }
+          return rows;
+        },
+      };
+    });
+
+    try {
+      const results = await store.searchVec(
+        "ignored",
+        model,
+        2,
+        [collection],
+        undefined,
+        [1, 0, 0, 0, 0, 0, 0, 0],
+        undefined,
+        { [collection]: ["large.md", "small.md"] },
+      );
+      expect(results.map(r => r.hash)).toEqual(["large-doc", "small-doc"]);
+      // Deferred hydration loads each winning body once (16,384 + 3 = 16,387), not 25x during chunk hydration.
+      expect(hydratedBodyBytes).toBe(bigBody.length + smallBody.length);
+      expect(scopedKnnPlans.length).toBeGreaterThanOrEqual(1);
+      for (const plan of scopedKnnPlans) {
+        expect(plan.join("\n")).not.toMatch(/TEMP B-TREE FOR DISTINCT/i);
+      }
+    } finally {
+      prepareSpy.mockRestore();
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("searchVec excludes inactive and unauthorized documents from returned results", async () => {
     const store = await createTestStore();
     const allowed = await createTestCollection({ name: "allowed", pwd: "/test/allowed" });
     const denied = await createTestCollection({ name: "denied", pwd: "/test/denied" });

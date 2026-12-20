@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- Project `d.modified_at` in `searchVec` (using the primary document path on shared-content aliases), `searchFTS`, and `vectorSearchQuery` (`vsearch`), and backfill missing `modifiedAt` during `decisionQuery` deduplication so decision-model freshness scoring receives document timestamps across vector, lexical, and default hybrid retrieval.
+- Add `npm run release:check` (enforced in CI, `npm test`, and `publish.yml`) verifying `package.json` and `.claude-plugin/marketplace.json` stay in version lockstep, and upgrade `scripts/release.sh` with `--dry-run`, `--yes`, `--no-tag`, and pre-tag lint/type/version gates.
+
+### Maintenance
+
+- Remove dead `buildRrfTrace` helper and duplicate `eval-bm25.test.ts` while preserving `reciprocalRankFusion`, and strengthen retrieval, hydration-cost, structured-search, and HTTP MCP regression coverage.
+
 ## [3.4.2] - 2026-12-18
 
 ### Fixes

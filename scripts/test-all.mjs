@@ -32,6 +32,7 @@ function run(label, command, args, options = {}) {
   }
 }
 
+run("Release version sync", process.execPath, ["scripts/check-release-version.mjs"]);
 run("Knip dead-code analysis", process.execPath, [join(root, "node_modules", "knip", "bin", "knip.js")]);
 run("TypeScript build typecheck", process.execPath, [join(root, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.build.json", "--noEmit"]);
 run("SDK consumer typecheck", process.execPath, [join(root, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.test-types.json", "--noEmit"]);

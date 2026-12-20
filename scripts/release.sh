@@ -7,14 +7,42 @@ set -euo pipefail
 # bumps package.json, commits, and creates a tag. The actual publish
 # happens via GitHub Actions when the GitHub Release is published.
 #
-# Usage: ./scripts/release.sh [patch|minor|major|<version>]
+# Usage: ./scripts/release.sh [patch|minor|major|<version>] [--yes] [--dry-run] [--no-tag]
 # Examples:
-#   ./scripts/release.sh patch     # 0.9.0 -> 0.9.1
-#   ./scripts/release.sh minor     # 0.9.0 -> 0.10.0
-#   ./scripts/release.sh major     # 0.9.0 -> 1.0.0
-#   ./scripts/release.sh 1.0.0     # explicit version
+#   ./scripts/release.sh patch              # 0.9.0 -> 0.9.1
+#   ./scripts/release.sh patch --dry-run    # preview changes without writing/committing
+#   ./scripts/release.sh patch --yes        # non-interactive (for scripts/agents)
+#   ./scripts/release.sh 1.0.0 --no-tag     # bump + commit without tagging
 
-BUMP="${1:?Usage: release.sh [patch|minor|major|<version>]}"
+BUMP=""
+AUTO_YES=0
+DRY_RUN=0
+NO_TAG=0
+
+for arg in "$@"; do
+  case "$arg" in
+    -y|--yes) AUTO_YES=1 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --no-tag) NO_TAG=1 ;;
+    -h|--help)
+      echo "Usage: release.sh [patch|minor|major|<version>] [--yes] [--dry-run] [--no-tag]"
+      exit 0
+      ;;
+    -*)
+      echo "Error: unknown option $arg" >&2
+      exit 1
+      ;;
+    *)
+      if [[ -n "$BUMP" ]]; then
+        echo "Error: unexpected extra argument $arg" >&2
+        exit 1
+      fi
+      BUMP="$arg"
+      ;;
+  esac
+done
+
+: "${BUMP:?Usage: release.sh [patch|minor|major|<version>] [--yes] [--dry-run] [--no-tag]}"
 
 # Ensure we're on main and clean
 BRANCH=$(git branch --show-current)
@@ -23,7 +51,7 @@ if [[ "$BRANCH" != "main" ]]; then
   exit 1
 fi
 
-if [[ -n "$(git status --porcelain)" ]]; then
+if [[ "$DRY_RUN" -eq 0 && -n "$(git status --porcelain)" ]]; then
   echo "Error: working directory not clean" >&2
   git status --short
   exit 1
@@ -54,6 +82,14 @@ bump_version() {
 }
 
 NEW=$(bump_version "$CURRENT" "$BUMP")
+if ! [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "Error: computed version '$NEW' is not valid semver" >&2
+  exit 1
+fi
+if git rev-parse -q --verify "refs/tags/v$NEW" >/dev/null; then
+  echo "Error: tag v$NEW already exists" >&2
+  exit 1
+fi
 DATE=$(date +%Y-%m-%d)
 echo "New version:     $NEW"
 echo ""
@@ -65,7 +101,7 @@ if [[ ! -f CHANGELOG.md ]]; then
   exit 1
 fi
 
-# The [Unreleased] section must have content
+# The [Unreleased] section must exist and have non-empty content
 if ! grep -q "^## \[Unreleased\]" CHANGELOG.md; then
   echo "Error: no [Unreleased] section in CHANGELOG.md" >&2
   echo "" >&2
@@ -78,6 +114,22 @@ if ! grep -q "^## \[Unreleased\]" CHANGELOG.md; then
   exit 1
 fi
 
+UNRELEASED_BODY=$(awk '
+  /^## \[Unreleased\]/ { in_section=1; next }
+  /^## \[/ && in_section { exit }
+  in_section && NF { print }
+' CHANGELOG.md)
+if [[ -z "$UNRELEASED_BODY" ]]; then
+  echo "Error: [Unreleased] section in CHANGELOG.md is empty" >&2
+  exit 1
+fi
+
+# --- Pre-release static checks ---
+
+npm run release:check
+npm run lint
+npm run test:types
+
 # --- Preview release notes ---
 
 echo "--- Release notes (will appear on GitHub) ---"
@@ -85,11 +137,18 @@ echo "--- Release notes (will appear on GitHub) ---"
 echo "--- End ---"
 echo ""
 
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] Would update CHANGELOG.md, package.json, .claude-plugin/marketplace.json to $NEW, commit, and tag v$NEW."
+  exit 0
+fi
+
 # --- Confirm ---
 
-read -p "Release v$NEW? [y/N] " -n 1 -r
-echo ""
-[[ $REPLY =~ ^[Yy]$ ]] || { echo "Aborted."; exit 1; }
+if [[ "$AUTO_YES" -eq 0 ]]; then
+  read -p "Release v$NEW? [y/N] " -n 1 -r
+  echo ""
+  [[ $REPLY =~ ^[Yy]$ ]] || { echo "Aborted."; exit 1; }
+fi
 
 # --- Rename [Unreleased] -> [X.Y.Z] - date, add fresh [Unreleased] ---
 
@@ -104,7 +163,7 @@ awk '
   { print }
 ' CHANGELOG.md > CHANGELOG.md.tmp && mv CHANGELOG.md.tmp CHANGELOG.md
 
-# --- Bump version and commit ---
+# --- Bump version and verify sync ---
 
 jq --arg v "$NEW" '.version = $v' package.json > package.json.tmp && mv package.json.tmp package.json
 
@@ -119,12 +178,21 @@ sed 's/"version": "[^"]*"/"version": "'"$NEW"'"/' \
 grep -qF "\"version\": \"$NEW\"" .claude-plugin/marketplace.json.tmp
 mv .claude-plugin/marketplace.json.tmp .claude-plugin/marketplace.json
 
+npm run release:check -- "v$NEW"
+npm run build
+
 git add package.json CHANGELOG.md .claude-plugin/marketplace.json
 git commit -m "release: v$NEW"
-git tag -a "v$NEW" -m "v$NEW"
+if [[ "$NO_TAG" -eq 0 ]]; then
+  git tag -a "v$NEW" -m "v$NEW"
+fi
 
 echo ""
-echo "Created commit and tag v$NEW"
+if [[ "$NO_TAG" -eq 0 ]]; then
+  echo "Created commit and tag v$NEW"
+else
+  echo "Created commit for v$NEW (--no-tag)"
+fi
 echo ""
 echo "Next: push, then publish the GitHub Release to trigger npm publishing"
 echo ""

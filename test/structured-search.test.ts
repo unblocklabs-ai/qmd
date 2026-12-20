@@ -8,44 +8,22 @@
  * Run with: bun test structured-search.test.ts
  */
 
-import { describe, test, expect, beforeAll, afterAll } from "vitest";
+import { describe, test, expect, beforeAll, afterAll, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createStore,
+  getEmbeddingFingerprint,
+  hashContent,
+  insertContent,
+  insertDocument,
   structuredSearch,
   validateSemanticQuery,
   validateLexQuery,
-  type ExpandedQuery,
   type Store,
 } from "../src/store.js";
 import { disposeDefaultLlamaCpp } from "../src/llm.js";
-
-
-// =============================================================================
-// ExpandedQuery Type Tests
-// =============================================================================
-
-describe("ExpandedQuery type", () => {
-  test("accepts lex type", () => {
-    const search: ExpandedQuery = { type: "lex", query: "test" };
-    expect(search.type).toBe("lex");
-    expect(search.query).toBe("test");
-  });
-
-  test("accepts vec type", () => {
-    const search: ExpandedQuery = { type: "vec", query: "test" };
-    expect(search.type).toBe("vec");
-    expect(search.query).toBe("test");
-  });
-
-  test("accepts hyde type", () => {
-    const search: ExpandedQuery = { type: "hyde", query: "test" };
-    expect(search.type).toBe("hyde");
-    expect(search.query).toBe("test");
-  });
-});
 
 // =============================================================================
 // structuredSearch Function Tests
@@ -54,6 +32,7 @@ describe("ExpandedQuery type", () => {
 describe("structuredSearch", () => {
   let testDir: string;
   let store: Store;
+  const origConfigDir = process.env.QMD_CONFIG_DIR;
 
   beforeAll(async () => {
     testDir = await mkdtemp(join(tmpdir(), "qmd-structured-test-"));
@@ -61,11 +40,45 @@ describe("structuredSearch", () => {
     const testConfigDir = await mkdtemp(join(testDir, "config-"));
     process.env.QMD_CONFIG_DIR = testConfigDir;
     store = createStore(testDbPath);
+    const model = "test-structured-model";
+    const fingerprint = getEmbeddingFingerprint(model);
+    store.llm = {
+      embedModelName: model,
+      embed: vi.fn(async (text: string) => ({
+        embedding: text.includes("semantic-only") ? [0, 1, 0] : [1, 0, 0],
+        model,
+      })),
+    } as any;
+    store.ensureVecTable(3);
+    const now = "2026-06-01T00:00:00.000Z";
+    for (let i = 0; i < 7; i++) {
+      const body = `test structured document ${i} with matching evidence`;
+      const hash = await hashContent(body);
+      insertContent(store.db, hash, body, now);
+      insertDocument(store.db, "docs", `doc-${i}.md`, `Doc ${i}`, hash, now, now);
+      store.db.prepare(`INSERT INTO content_vectors
+        (hash, seq, pos, chunk_len, model, embed_fingerprint, embedded_at) VALUES (?, 0, 0, ?, ?, ?, ?)`)
+        .run(hash, body.length, model, fingerprint, now);
+      store.db.prepare("INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)")
+        .run(`${hash}_0`, new Float32Array([1 - i * 0.05, i * 0.05, 0]));
+    }
+    const hydeBody = "hypothetical passage about distributed consensus";
+    const hydeHash = await hashContent(hydeBody);
+    insertContent(store.db, hydeHash, hydeBody, now);
+    insertDocument(store.db, "docs", "consensus.md", "Consensus", hydeHash, now, now);
+    store.db.prepare(`INSERT INTO content_vectors
+      (hash, seq, pos, chunk_len, model, embed_fingerprint, embedded_at) VALUES (?, 0, 0, ?, ?, ?, ?)`)
+      .run(hydeHash, hydeBody.length, model, fingerprint, now);
+    store.db.prepare("INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)")
+      .run(`${hydeHash}_0`, new Float32Array([0, 1, 0]));
   });
 
   afterAll(async () => {
+    vi.restoreAllMocks();
     store.close();
     await disposeDefaultLlamaCpp();
+    if (origConfigDir !== undefined) process.env.QMD_CONFIG_DIR = origConfigDir;
+    else delete process.env.QMD_CONFIG_DIR;
     if (testDir) {
       await rm(testDir, { recursive: true, force: true });
     }
@@ -83,26 +96,34 @@ describe("structuredSearch", () => {
     expect(results).toEqual([]);
   });
 
-  test("accepts all search types without error", async () => {
-    // These may return empty results but should not throw
-    await expect(structuredSearch(store, [{ type: "lex", query: "test" }], { skipRerank: true })).resolves.toBeDefined();
-    // vec and hyde require embeddings, so just test lex
+  test("routes lex, vec, and hyde search types against populated documents", async () => {
+    const lex = await structuredSearch(store, [{ type: "lex", query: "structured" }], { limit: 10, skipRerank: true, explain: true });
+    expect(lex).toHaveLength(7);
+    expect(lex[0]?.explain?.methods).toEqual(["bm25"]);
+
+    const vec = await structuredSearch(store, [{ type: "vec", query: "structured evidence" }], { limit: 3, skipRerank: true, explain: true });
+    expect(vec).toHaveLength(3);
+    expect(vec[0]?.explain?.methods).toEqual(["vector"]);
+
+    const hyde = await structuredSearch(store, [{ type: "hyde", query: "semantic-only consensus explanation" }], { limit: 1, skipRerank: true, explain: true });
+    expect(hyde).toHaveLength(1);
+    expect(hyde[0]?.file).toBe("qmd://docs/consensus.md");
+    expect(hyde[0]?.explain?.methods).toEqual(["vector"]);
   });
 
-  test("respects limit option", async () => {
-    const results = await structuredSearch(store, [
-      { type: "lex", query: "test" }
-    ], { limit: 5, skipRerank: true });
-    expect(results.length).toBeLessThanOrEqual(5);
+  test("respects limit option on populated results", async () => {
+    const all = await structuredSearch(store, [{ type: "lex", query: "test" }], { limit: 10, skipRerank: true });
+    expect(all).toHaveLength(7);
+    const limited = await structuredSearch(store, [{ type: "lex", query: "test" }], { limit: 5, skipRerank: true });
+    expect(limited).toHaveLength(5);
   });
 
-  test("respects minScore option", async () => {
-    const results = await structuredSearch(store, [
-      { type: "lex", query: "test" }
-    ], { minScore: 0.5, skipRerank: true });
-    for (const r of results) {
-      expect(r.score).toBeGreaterThanOrEqual(0.5);
-    }
+  test("respects minScore option on populated results", async () => {
+    const all = await structuredSearch(store, [{ type: "lex", query: "test" }], { limit: 10, skipRerank: true });
+    expect(all).toHaveLength(7);
+    const filtered = await structuredSearch(store, [{ type: "lex", query: "test" }], { limit: 10, minScore: 0.5, skipRerank: true });
+    // Rank 0 = 1/(0+1) = 1.0, rank 1 = 1/(1+1) = 0.5 (inclusive boundary), rank 2 = 0.333... (excluded).
+    expect(filtered.map(r => r.score)).toEqual([1, 0.5]);
   });
 
   test("throws when lex query contains newline characters", async () => {

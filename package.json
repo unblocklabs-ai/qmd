@@ -45,6 +45,7 @@
     "rerank": "tsx src/cli/qmd.ts rerank",
     "inspector": "npx @modelcontextprotocol/inspector tsx src/cli/qmd.ts mcp",
     "release": "./scripts/release.sh",
+    "release:check": "node scripts/check-release-version.mjs",
     "smoke:package-grammars": "node scripts/check-package-grammars.mjs"
   },
   "publishConfig": {

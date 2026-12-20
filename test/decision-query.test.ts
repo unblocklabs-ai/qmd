@@ -20,11 +20,12 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-async function document(path: string, body: string, collection = "docs"): Promise<SearchResult> {
+async function document(path: string, body: string, collection = "docs", modifiedAt?: string, createdAt?: string): Promise<SearchResult> {
   const hash = await hashContent(body);
-  const now = new Date().toISOString();
-  insertContent(store.internal.db, hash, body, now);
-  insertDocument(store.internal.db, collection, path, path, hash, now, now);
+  const now = modifiedAt ?? new Date().toISOString();
+  const created = createdAt ?? now;
+  insertContent(store.internal.db, hash, body, created);
+  insertDocument(store.internal.db, collection, path, path, hash, created, now);
   return { filepath: `qmd://${collection}/${path}`, displayPath: `${collection}/${path}`, hash,
     docid: hash.slice(0, 6), title: path, collectionName: collection, modifiedAt: now,
     body, bodyLength: body.length, context: null, score: 0.9, source: "vec", chunkPos: 0, chunkLen: body.length };
@@ -418,10 +419,32 @@ test("typed lexical phrase/negation and explicit no-rerank remain local", async 
 });
 
 test("missing credentials fail before retrieval; malformed provider output never becomes an empty success", async () => {
+  const doc = await document("match.md", "staging evidence");
+  const { db, llm } = store.internal;
+  const model = llm!.embedModelName;
+  const embedFingerprint = getEmbeddingFingerprint(model);
+  const embed = vi.spyOn(llm!, "embed").mockResolvedValue({ embedding: [1, 0, 0], model });
+  store.internal.ensureVecTable(3);
+  db.prepare(`INSERT INTO content_vectors
+    (hash, seq, pos, chunk_len, model, embed_fingerprint, embedded_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run(doc.hash, 0, 0, doc.body!.length, model, embedFingerprint, doc.modifiedAt);
+  db.prepare("INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)")
+    .run(`${doc.hash}_0`, new Float32Array([1, 0, 0]));
   const vector = vi.spyOn(store.internal, "searchVec");
+
+  // Positive control: with valid credentials, the populated vector index is actually queried.
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(score(3));
+  const ok = await store.search({ query: "staging", decisionModel, explain: true });
+  expect(ok).toHaveLength(1);
+  expect(ok[0]?.explain?.methods).toEqual(["vector", "bm25"]);
+  expect(vector).toHaveBeenCalledTimes(1);
+  expect(embed).toHaveBeenCalledTimes(1);
+  vector.mockClear();
+  embed.mockClear();
+
   await expect(store.search({ query: "staging", decisionModel: { apiKey: "" } })).rejects.toThrow("requires CODEX_LB_API_KEY");
   expect(vector).not.toHaveBeenCalled();
-  await document("match.md", "staging evidence");
+  expect(embed).not.toHaveBeenCalled();
   vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ secretDiagnostic: "never include this" }));
   await expect(store.search({ query: "staging", decisionModel })).rejects.toThrow("Decision model query scoring failed for 1 candidates");
 });
@@ -464,12 +487,29 @@ test("SDK search accepts Codex environment credentials and explicit raw or doten
 });
 
 test("cancellation stops query and vsearch remains independent of the decision model", async () => {
+  const doc = await document("vec.md", "staging vector evidence");
+  const { db, llm } = store.internal;
+  const model = llm!.embedModelName;
+  const embedFingerprint = getEmbeddingFingerprint(model);
+  const embed = vi.spyOn(llm!, "embed").mockResolvedValue({ embedding: [1, 0, 0], model });
+  store.internal.ensureVecTable(3);
+  db.prepare(`INSERT INTO content_vectors
+    (hash, seq, pos, chunk_len, model, embed_fingerprint, embedded_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run(doc.hash, 0, 0, doc.body!.length, model, embedFingerprint, doc.modifiedAt);
+  db.prepare("INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)")
+    .run(`${doc.hash}_0`, new Float32Array([1, 0, 0]));
+  const vector = vi.spyOn(store.internal, "searchVec");
+
   const controller = new AbortController();
-  controller.abort();
+  controller.abort(new Error("cancelled-before-retrieval"));
   const fetch = vi.spyOn(globalThis, "fetch");
-  await expect(store.search({ query: "staging", decisionModel, signal: controller.signal })).rejects.toThrow();
+  await expect(store.search({ query: "staging", decisionModel, signal: controller.signal })).rejects.toThrow("cancelled-before-retrieval");
+  expect(vector).not.toHaveBeenCalled();
+  expect(embed).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
-  expect(await store.vsearch("staging", { expand: false })).toEqual([]);
+  const vhits = await store.vsearch("staging", { expand: false });
+  expect(vhits.map(h => h.file)).toEqual([doc.filepath]);
+  expect(embed).toHaveBeenCalledTimes(1);
   expect(fetch).not.toHaveBeenCalled();
 });
 
@@ -489,20 +529,89 @@ test("query bounds concurrent API requests and stops the remaining queue on canc
   expect(calls).toBe(6);
 });
 
-test("query forwards candidate modifiedAt timestamp to decision model for freshness scoring", async () => {
-  const doc = await document("fresh.md", "staging deploy policy updated");
+test("query forwards candidate modifiedAt timestamp across lexical, vector, hybrid, and shared-content aliases", async () => {
+  const createdAt = "2020-01-01T00:00:00.000Z";
+  const olderAt = "2025-01-15T10:00:00.000Z";
+  const newerAt = "2026-11-20T18:30:00.000Z";
+  const body = "staging deploy policy updated";
+  const primary = await document("fresh.md", body, "docs", olderAt, createdAt);
+  const alias = await document("alias.md", body, "other", newerAt, createdAt);
+
+  const { db, llm } = store.internal;
+  const model = llm!.embedModelName;
+  const embedFingerprint = getEmbeddingFingerprint(model);
+  vi.spyOn(llm!, "embed").mockResolvedValue({ embedding: [1, 0, 0], model });
+  store.internal.ensureVecTable(3);
+  db.prepare(`INSERT INTO content_vectors
+    (hash, seq, pos, chunk_len, model, embed_fingerprint, embedded_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run(primary.hash, 0, 0, body.length, model, embedFingerprint, newerAt);
+  db.prepare("INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)")
+    .run(`${primary.hash}_0`, new Float32Array([1, 0, 0]));
+
+  // Direct lexical and vector retrieval both carry real document modifiedAt (not created_at), respecting collection priority on aliases.
+  const lexHits = await store.searchLex("staging", { collection: ["other", "docs"] });
+  expect(lexHits.map(hit => ({ filepath: hit.filepath, modifiedAt: hit.modifiedAt }))).toEqual([
+    { filepath: alias.filepath, modifiedAt: newerAt },
+    { filepath: primary.filepath, modifiedAt: olderAt },
+  ]);
+  const [vecOther] = await store.searchVector("staging", { collection: ["other", "docs"] });
+  expect(vecOther?.filepath).toBe(alias.filepath);
+  expect(vecOther?.modifiedAt).toBe(newerAt);
+  const [vecDocs] = await store.searchVector("staging", { collection: ["docs", "other"] });
+  expect(vecDocs?.filepath).toBe(primary.filepath);
+  expect(vecDocs?.modifiedAt).toBe(olderAt);
+  const [vsearchHit] = await store.vsearch("staging", { collection: ["other", "docs"], expand: false });
+  expect(vsearchHit?.file).toBe(alias.filepath);
+  expect(vsearchHit?.modifiedAt).toBe(newerAt);
+
   const seen: Array<{ excerpt: string; sourcePath: string; modifiedAt?: string }> = [];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
-    const body = JSON.parse(String(init?.body)) as { state: Array<{ candidate: { excerpt: string; sourcePath: string; modifiedAt?: string } }> };
-    seen.push(body.state[0]!.candidate);
+    const req = JSON.parse(String(init?.body)) as { state: Array<{ candidate: { excerpt: string; sourcePath: string; modifiedAt?: string } }> };
+    seen.push(req.state[0]!.candidate);
     return score(3);
   });
-  const results = await store.search({ query: "staging", decisionModel });
-  expect(results).toHaveLength(1);
-  expect(results[0]?.modifiedAt).toBe(doc.modifiedAt);
-  expect(seen).toEqual([{
-    excerpt: "staging deploy policy updated",
-    sourcePath: "qmd://docs/fresh.md",
-    modifiedAt: doc.modifiedAt,
-  }]);
+
+  const cases: Array<{ label: string; expectedMethods: Array<"vector" | "bm25">; run: () => ReturnType<QMDStore["search"]> }> = [
+    { label: "lexical only", expectedMethods: ["bm25"], run: () => store.search({ queries: [{ type: "lex", query: "staging" }], collection: "docs", decisionModel, explain: true }) },
+    { label: "vector only", expectedMethods: ["vector"], run: () => store.search({ queries: [{ type: "vec", query: "staging" }], collection: "docs", decisionModel, explain: true }) },
+    { label: "lex -> vec", expectedMethods: ["bm25", "vector"], run: () => store.search({ queries: [{ type: "lex", query: "staging" }, { type: "vec", query: "staging" }], collection: "docs", decisionModel, explain: true }) },
+    { label: "vec -> lex", expectedMethods: ["vector", "bm25"], run: () => store.search({ queries: [{ type: "vec", query: "staging" }, { type: "lex", query: "staging" }], collection: "docs", decisionModel, explain: true }) },
+    { label: "default hybrid indexed", expectedMethods: ["vector", "bm25"], run: () => store.search({ query: "staging", collection: "docs", decisionModel, explain: true }) },
+  ];
+
+  for (const { label, expectedMethods, run } of cases) {
+    seen.length = 0;
+    const results = await run();
+    expect(results, label).toHaveLength(1);
+    expect(results[0]?.explain?.methods, label).toEqual(expectedMethods);
+    expect(results[0]?.modifiedAt, label).toBe(olderAt);
+    expect(seen, label).toEqual([{
+      excerpt: body,
+      sourcePath: primary.filepath,
+      modifiedAt: olderAt,
+    }]);
+  }
+
+  // Defensive merge backfill: if a vector hit lacks modifiedAt, a subsequent lexical hit backfills it during dedup.
+  seen.length = 0;
+  const vecSpy = vi.spyOn(store.internal, "searchVec").mockResolvedValueOnce([{ ...primary, modifiedAt: "" }]);
+  const backfilled = await store.search({
+    queries: [{ type: "vec", query: "staging" }, { type: "lex", query: "staging" }],
+    collection: "docs",
+    decisionModel,
+    explain: true,
+  });
+  vecSpy.mockRestore();
+  expect(backfilled[0]?.explain?.methods).toEqual(["vector", "bm25"]);
+  expect(backfilled[0]?.modifiedAt).toBe(olderAt);
+  expect(seen).toEqual([{ excerpt: body, sourcePath: primary.filepath, modifiedAt: olderAt }]);
+
+  // Shared-content alias priority in default hybrid search forwards each path's own modifiedAt.
+  seen.length = 0;
+  const aliasResults = await store.search({ query: "staging", collections: ["other", "docs"], decisionModel, explain: true });
+  expect(aliasResults.find(r => r.file === alias.filepath)?.modifiedAt).toBe(newerAt);
+  expect(aliasResults.find(r => r.file === alias.filepath)?.explain?.methods).toEqual(["vector", "bm25"]);
+  expect(aliasResults.find(r => r.file === primary.filepath)?.modifiedAt).toBe(olderAt);
+  expect(seen).toContainEqual({ excerpt: body, sourcePath: alias.filepath, modifiedAt: newerAt });
+  expect(seen).toContainEqual({ excerpt: body, sourcePath: primary.filepath, modifiedAt: olderAt });
 });

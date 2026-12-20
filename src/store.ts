@@ -2775,25 +2775,6 @@ export type RankedResult = {
   chunkLen?: number;
 };
 
-type RRFContributionTrace = {
-  listIndex: number;
-  source: "fts" | "vec";
-  queryType: "original" | "lex" | "vec" | "hyde";
-  query: string;
-  rank: number;            // 1-indexed rank within list
-  weight: number;
-  backendScore: number;    // Backend-normalized score before fusion
-  rrfContribution: number; // weight / (k + rank)
-};
-
-export type RRFScoreTrace = {
-  contributions: RRFContributionTrace[];
-  baseScore: number;       // Sum of reciprocal-rank contributions
-  topRank: number;         // Best (lowest) rank seen across lists
-  topRankBonus: number;    // +0.05 for rank 1, +0.02 for rank 2-3
-  totalScore: number;      // baseScore + topRankBonus
-};
-
 export type HybridQueryExplain = {
   ranking: "decision" | "retrieval";
   methods: Array<"vector" | "bm25">;
@@ -4470,7 +4451,7 @@ export function searchFTS(db: Database, query: string, limit: number = 20,
       hash: row.hash,
       docid: getDocid(row.hash),
       collectionName: row.collection,
-      modifiedAt: "",  // Not available in FTS query
+      modifiedAt: row.modified_at,
       bodyLength: row.doc.length,
       body: row.doc,
       context: getContextForFile(db, filepath),
@@ -4742,7 +4723,8 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
           d.path,
           'qmd://' || d.collection || '/' || d.path AS filepath,
           d.collection || '/' || d.path AS display_path,
-          d.title
+          d.title,
+          d.modified_at
         FROM json_each(?) AS k
         CROSS JOIN content_vectors cv ON cv.hash = json_extract(k.value, '$[0]')
           AND cv.seq = json_extract(k.value, '$[1]')
@@ -4770,6 +4752,7 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
         filepath: string;
         display_path: string;
         title: string;
+        modified_at: string;
       }>;
       trace?.({
         stage: "hydration",
@@ -4841,7 +4824,7 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
             hash: bestChunk.hash,
             docid: getDocid(bestChunk.hash),
             collectionName: primary.collection,
-            modifiedAt: "",  // Not available in vec query
+            modifiedAt: primary.modified_at,
             bodyLength: body.length,
             body,
             context: getContextForFile(db, primary.filepath),
@@ -5266,72 +5249,6 @@ export function reciprocalRankFusion(
   return Array.from(scores.values())
     .sort((a, b) => b.rrfScore - a.rrfScore)
     .map(e => ({ ...e.result, score: e.rrfScore }));
-}
-
-/**
- * Build per-document RRF contribution traces for explain/debug output.
- */
-export function buildRrfTrace(
-  resultLists: RankedResult[][],
-  weights: number[] = [],
-  listMeta: RankedListMeta[] = [],
-  k: number = 60
-): Map<string, RRFScoreTrace> {
-  const traces = new Map<string, RRFScoreTrace>();
-
-  for (let listIdx = 0; listIdx < resultLists.length; listIdx++) {
-    const list = resultLists[listIdx];
-    if (!list) continue;
-    const weight = weights[listIdx] ?? 1.0;
-    const meta = listMeta[listIdx] ?? {
-      source: "fts",
-      queryType: "original",
-      query: "",
-    } as const;
-
-    for (let rank0 = 0; rank0 < list.length; rank0++) {
-      const result = list[rank0];
-      if (!result) continue;
-      const rank = rank0 + 1; // 1-indexed rank for explain output
-      const contribution = weight / (k + rank);
-      const existing = traces.get(result.file);
-
-      const detail: RRFContributionTrace = {
-        listIndex: listIdx,
-        source: meta.source,
-        queryType: meta.queryType,
-        query: meta.query,
-        rank,
-        weight,
-        backendScore: result.score,
-        rrfContribution: contribution,
-      };
-
-      if (existing) {
-        existing.baseScore += contribution;
-        existing.topRank = Math.min(existing.topRank, rank);
-        existing.contributions.push(detail);
-      } else {
-        traces.set(result.file, {
-          contributions: [detail],
-          baseScore: contribution,
-          topRank: rank,
-          topRankBonus: 0,
-          totalScore: 0,
-        });
-      }
-    }
-  }
-
-  for (const trace of traces.values()) {
-    let bonus = 0;
-    if (trace.topRank === 1) bonus = 0.05;
-    else if (trace.topRank <= 3) bonus = 0.02;
-    trace.topRankBonus = bonus;
-    trace.totalScore = trace.baseScore + bonus;
-  }
-
-  return traces;
 }
 
 // =============================================================================
@@ -6076,12 +5993,6 @@ export interface HybridQueryResult {
   explain?: HybridQueryExplain;
 }
 
-export type RankedListMeta = {
-  source: "fts" | "vec";
-  queryType: "original" | "lex" | "vec" | "hyde";
-  query: string;
-};
-
 /** BM25 + literal vector recall, deduplication and independent decision-model scoring. */
 export async function hybridQuery(
   store: Store, query: string, options?: HybridQueryOptions,
@@ -6109,6 +6020,7 @@ export interface VectorSearchResult {
   score: number;
   context: string | null;
   docid: string;
+  modifiedAt?: string;
   bestChunk: string;
   chunkPos: number;
   chunkLen: number;
@@ -6163,6 +6075,7 @@ export async function vectorSearchQuery(
           score: r.score,
           context: store.getContextForFile(r.filepath),
           docid: r.docid,
+          ...(r.modifiedAt ? { modifiedAt: r.modifiedAt } : {}),
           bestChunk: r.body?.slice(r.chunkPos ?? 0, (r.chunkPos ?? 0) + (r.chunkLen ?? 0)) ?? "",
           chunkPos: r.chunkPos ?? 0,
           chunkLen: r.chunkLen ?? 0,

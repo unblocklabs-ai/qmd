@@ -209,7 +209,8 @@ describe("extractSnippet intent weight behavior", () => {
       undefined, undefined,
       "web latency and page speed"
     );
-    // Intent terms "web", "latency" match line 2
+    // Intent terms "web", "latency" break the tie in favor of line 2 (positive control above picked line 1).
+    expect(withIntent.line).toBe(2);
     expect(withIntent.snippet).toContain("web latency");
   });
 });

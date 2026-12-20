@@ -298,25 +298,6 @@ describe("MCP Server", () => {
       const results = searchFTS(testDb, "meeting", 1);
       expect(results.length).toBe(1);
     });
-
-    // Note: Collection filtering tests removed - collections are now managed in YAML, not DB
-
-    test("formats results as structured content", () => {
-      const results = searchFTS(testDb, "api", 10);
-      const filtered = results.map(r => ({
-        file: r.displayPath,
-        title: r.title,
-        score: Math.round(r.score * 100) / 100,
-        context: getContextForFile(testDb, r.filepath),
-        snippet: extractSnippet(r.body || "", "api", 300, r.chunkPos).snippet,
-      }));
-      // MCP now returns structuredContent with results array
-      expect(filtered.length).toBeGreaterThan(0);
-      expect(filtered[0]).toHaveProperty("file");
-      expect(filtered[0]).toHaveProperty("title");
-      expect(filtered[0]).toHaveProperty("score");
-      expect(filtered[0]).toHaveProperty("snippet");
-    });
   });
 
   // ===========================================================================
@@ -467,26 +448,6 @@ describe("MCP Server", () => {
       if ("error" in result) {
         expect(result.error).toBe("not_found");
       }
-    });
-
-    test("suggests similar files when not found", () => {
-      const result = findDocument(testDb, "readm.md", { includeBody: false }); // typo
-      expect("error" in result).toBe(true);
-      if ("error" in result) {
-        expect(result.error).toBe("not_found");
-        if (result.error === "not_found") {
-          expect(result.similarFiles.length).toBeGreaterThanOrEqual(0);
-        }
-      }
-    });
-
-    test("supports line range with :line suffix", () => {
-      const meta = findDocument(testDb, "readme.md:2", { includeBody: false });
-      expect("error" in meta).toBe(false);
-      if ("error" in meta) return;
-      const body = getDocumentBody(testDb, meta, 2, 2) ?? "";
-      const lines = body.split("\n");
-      expect(lines.length).toBeLessThanOrEqual(2);
     });
 
     test("supports fromLine parameter", () => {
@@ -711,66 +672,6 @@ describe("MCP Server", () => {
       }
       expect(text).toContain("<!-- Context: Meeting notes and transcripts -->");
     });
-
-    test("handles URL-encoded special characters", () => {
-      // Test various URL encodings
-      const testCases = [
-        { encoded: "readme.md", decoded: "readme.md" },
-        { encoded: "meetings%2Fmeeting-2024-01.md", decoded: "meetings/meeting-2024-01.md" },
-        { encoded: "api.md%3A10", decoded: "api.md:10" }, // with line number
-      ];
-
-      for (const { encoded, decoded } of testCases) {
-        expect(decodeURIComponent(encoded)).toBe(decoded);
-      }
-    });
-
-    test("handles double-encoded URLs", () => {
-      // Some clients may double-encode
-      const doubleEncoded = "meetings%252Fmeeting-2024-01.md";
-      const singleDecoded = decodeURIComponent(doubleEncoded);
-      expect(singleDecoded).toBe("meetings%2Fmeeting-2024-01.md");
-
-      const fullyDecoded = decodeURIComponent(singleDecoded);
-      expect(fullyDecoded).toBe("meetings/meeting-2024-01.md");
-    });
-
-    test("handles URL-encoded paths with spaces", () => {
-      // Add a document with spaces in the path
-      const now = new Date().toISOString();
-      const body = "# Podcast Episode\n\nInterview content here.";
-      const hash = "hash_spaces";
-      const path = "External Podcast/2023 April - Interview.md";
-
-      // Insert content first
-      testDb.prepare(`
-        INSERT OR IGNORE INTO content (hash, doc, created_at)
-        VALUES (?, ?, ?)
-      `).run(hash, body, now);
-
-      // Then insert document metadata
-      testDb.prepare(`
-        INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
-        VALUES ('docs', ?, ?, ?, ?, ?, 1)
-      `).run(path, "Podcast Episode", hash, now, now);
-
-      // Simulate URL-encoded path from MCP client
-      const encodedPath = "External%20Podcast%2F2023%20April%20-%20Interview.md";
-      const decodedPath = decodeURIComponent(encodedPath);
-
-      expect(decodedPath).toBe("External Podcast/2023 April - Interview.md");
-
-      const doc = testDb.prepare(`
-        SELECT 'qmd://' || d.collection || '/' || d.path as filepath, d.path as display_path, content.doc as body
-        FROM documents d
-        JOIN content ON content.hash = d.hash
-        WHERE d.path = ? AND d.active = 1
-      `).get(decodedPath) as { filepath: string; display_path: string; body: string } | null;
-
-      expect(doc).not.toBeNull();
-      expect(doc?.display_path).toBe("External Podcast/2023 April - Interview.md");
-      expect(doc?.body).toContain("Podcast Episode");
-    });
   });
 
   // ===========================================================================
@@ -819,77 +720,6 @@ describe("MCP Server", () => {
       expect(snippet).toContain("KEYWORD");
     });
   });
-
-  // ===========================================================================
-  // MCP Spec Compliance
-  // ===========================================================================
-
-  describe("MCP spec compliance", () => {
-    test("encodeQmdPath preserves slashes but encodes special chars", () => {
-      // Helper function behavior (tested indirectly through resource URIs)
-      const path = "External Podcast/2023 April - Interview.md";
-      const segments = path.split('/').map(s => encodeURIComponent(s)).join('/');
-      expect(segments).toBe("External%20Podcast/2023%20April%20-%20Interview.md");
-      expect(segments).toContain("/"); // Slashes preserved
-      expect(segments).toContain("%20"); // Spaces encoded
-    });
-
-    test("search results have correct structure for structuredContent", () => {
-      const results = searchFTS(testDb, "readme", 5);
-      const structured = results.map(r => ({
-        file: r.displayPath,
-        title: r.title,
-        score: Math.round(r.score * 100) / 100,
-        context: getContextForFile(testDb, r.filepath),
-        snippet: extractSnippet(r.body || "", "readme", 300, r.chunkPos).snippet,
-      }));
-
-      expect(structured.length).toBeGreaterThan(0);
-      const item = structured[0]!;
-      expect(typeof item.file).toBe("string");
-      expect(typeof item.title).toBe("string");
-      expect(typeof item.score).toBe("number");
-      expect(item.score).toBeGreaterThanOrEqual(0);
-      expect(item.score).toBeLessThanOrEqual(1);
-      expect(typeof item.snippet).toBe("string");
-    });
-
-
-    test("embedded resources include name and title", () => {
-      // Simulate what qmd_get returns
-      const meta = findDocument(testDb, "readme.md", { includeBody: false });
-      expect("error" in meta).toBe(false);
-      if ("error" in meta) return;
-      const body = getDocumentBody(testDb, meta) ?? "";
-      const resource = {
-        uri: `qmd://${meta.displayPath}`,
-        name: meta.displayPath,
-        title: meta.title,
-        mimeType: "text/markdown",
-        text: body,
-      };
-      expect(resource.name).toBe("docs/readme.md");
-      expect(resource.title).toBe("Project README");
-      expect(resource.mimeType).toBe("text/markdown");
-    });
-
-    test("status response includes structuredContent", () => {
-      const status = getStatus(testDb);
-      // Verify structure matches StatusResult type
-      expect(typeof status.totalDocuments).toBe("number");
-      expect(typeof status.needsEmbedding).toBe("number");
-      expect(typeof status.hasVectorIndex).toBe("boolean");
-      expect(Array.isArray(status.collections)).toBe(true);
-      if (status.collections.length > 0) {
-        const col = status.collections[0]!;
-        expect(typeof col.name).toBe("string"); // Collections now use names, not IDs
-        expect(typeof col.path).toBe("string");
-        expect(typeof col.pattern).toBe("string");
-        expect(typeof col.documents).toBe("number");
-      }
-    });
-
-  });
 });
 
 // =============================================================================
@@ -929,6 +759,11 @@ describe("MCP HTTP Transport", () => {
         .run(fixtureHash, absLineFixtureBody, now);
       db.prepare(`INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active) VALUES ('docs', ?, ?, ?, ?, ?, 1)`)
         .run("absolute-line-fixture.md", "Absolute Line Fixture", fixtureHash, now, now);
+      const spacesHash = "hash-spaces-http";
+      db.prepare(`INSERT OR IGNORE INTO content (hash, doc, created_at) VALUES (?, ?, ?)`)
+        .run(spacesHash, "# Podcast Episode\n\nInterview content here.", now);
+      db.prepare(`INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active) VALUES ('docs', ?, ?, ?, ?, ?, 1)`)
+        .run("External Podcast/2023 April - Interview.md", "Podcast Episode", spacesHash, now, now);
     }
 
     // Sync config into SQLite
@@ -1100,7 +935,85 @@ describe("MCP HTTP Transport", () => {
       expect(json.result.content[0].text).toContain(`Document not found: ${file}`);
     } else {
       expect(json.result.content[0].resource.uri).toBe("qmd://docs/readme.md");
+      expect(json.result.content[0].resource.mimeType).toBe("text/markdown");
+      expect(json.result.content[0].resource.text).toContain("# Project README");
     }
+  });
+
+  test("POST /mcp get honors :line / :from:count suffixes and lets explicit fromLine/maxLines take precedence", async () => {
+    // :3:1 stops before EOF so ignoring the :count suffix fails immediately.
+    const suffixed = await mcpRequest(
+      "tools/call",
+      { name: "get", arguments: { file: "readme.md:3:1" } },
+      { "Mcp-Name": "get" },
+      5,
+    );
+    expect(suffixed.status).toBe(200);
+    expect(suffixed.json.result.isError ?? false).toBe(false);
+    expect(suffixed.json.result.content[0].resource.text).toBe(
+      "3: This is the main readme file for the project.",
+    );
+
+    // Explicit fromLine/maxLines override a conflicting :from:count suffix (regression for e7aec2f:
+    // findDocument only strips :line, so MCP must strip :from:count even when fromLine/maxLines are set).
+    const overridden = await mcpRequest(
+      "tools/call",
+      { name: "get", arguments: { file: "readme.md:5:1", fromLine: 1, maxLines: 1 } },
+      { "Mcp-Name": "get" },
+      6,
+    );
+    expect(overridden.status).toBe(200);
+    expect(overridden.json.result.isError ?? false).toBe(false);
+    expect(overridden.json.result.content[0].resource.text).toBe(
+      "1: # Project README",
+    );
+  });
+
+  test("POST /mcp get returns actionable typo suggestions on not_found", async () => {
+    const { status, json } = await mcpRequest(
+      "tools/call",
+      { name: "get", arguments: { file: "readm.md" } },
+      { "Mcp-Name": "get" },
+      7,
+    );
+    expect(status).toBe(200);
+    expect(json.result.isError).toBe(true);
+    expect(json.result.content[0].text).toContain("Document not found: readm.md");
+    expect(json.result.content[0].text).toContain("Did you mean one of these?");
+    expect(json.result.content[0].text).toContain("readme.md");
+  });
+
+  test("POST /mcp status returns real structuredContent and resources/read decodes space-containing URIs", async () => {
+    const statusRes = await mcpRequest("tools/call", { name: "status", arguments: {} }, { "Mcp-Name": "status" }, 8);
+    expect(statusRes.status).toBe(200);
+    const sc = statusRes.json.result.structuredContent;
+    expect(sc.totalDocuments).toBe(7);
+    expect(sc.needsEmbedding).toBe(3);
+    expect(sc.hasVectorIndex).toBe(true);
+    expect(sc.collections).toHaveLength(1);
+    expect(sc.collections[0]?.name).toBe("docs");
+    expect(sc.collections[0]?.documents).toBe(7);
+
+    const getSpaces = await mcpRequest(
+      "tools/call",
+      { name: "get", arguments: { file: "External Podcast/2023 April - Interview.md" } },
+      { "Mcp-Name": "get" },
+      9,
+    );
+    expect(getSpaces.status).toBe(200);
+    expect(getSpaces.json.result.content[0].resource.uri).toBe(
+      "qmd://docs/External%20Podcast/2023%20April%20-%20Interview.md",
+    );
+
+    const encodedUri = "qmd://docs/External%20Podcast/2023%20April%20-%20Interview.md";
+    const readRes = await mcpRequest(
+      "resources/read",
+      { uri: encodedUri },
+      { "Mcp-Name": encodedUri },
+      10,
+    );
+    expect(readRes.status).toBe(200);
+    expect(readRes.json.result.contents[0].text).toContain("Interview content here.");
   });
 
 });

@@ -184,6 +184,7 @@ release workflow, and git hook setup are documented in the
 [release skill](skills/release/SKILL.md).
 
 Key points:
+- Never hand-edit version fields across manifests — always run `npm run release -- <patch|minor|X.Y.Z>` (enforced by `npm run release:check` in CI and `publish.yml`)
 - Add changelog entries under `## [Unreleased]` **as you make changes**
 - The release script renames `[Unreleased]` → `[X.Y.Z] - date` at release time
 - Credit external PRs with `#NNN (thanks @username)`
