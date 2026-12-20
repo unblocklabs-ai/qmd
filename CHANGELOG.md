@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [3.4.3] - 2026-12-20
+
 ### Fixes
 
 - Project `d.modified_at` in `searchVec` (using the primary document path on shared-content aliases), `searchFTS`, and `vectorSearchQuery` (`vsearch`), and backfill missing `modifiedAt` during `decisionQuery` deduplication so decision-model freshness scoring receives document timestamps across vector, lexical, and default hybrid retrieval.
