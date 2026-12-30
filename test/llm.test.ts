@@ -23,6 +23,8 @@ import {
   prepareNodeLlamaCppEnvironment,
   resolveParallelismOverride,
   resolveSafeParallelism,
+  parseCgroupCpuMax,
+  resolveEffectiveCpuCores,
   computeGpuContextPoolSize,
   estimateEmbedContextMB,
   BASELINE_EMBED_CONTEXT_MB,
@@ -1650,5 +1652,25 @@ describe("LlamaCpp generate sequence dispose (node-llama-cpp 3.20)", () => {
     })).toBe("https://models.internal.local:8443/hf");
     expect(resolveHfEndpoint({ HF_ENDPOINT: "not-a-url" })).toBe("https://huggingface.co");
     expect(resolveHfEndpoint({ HF_ENDPOINT: "file:///etc/passwd" })).toBe("https://huggingface.co");
+  });
+
+  test("parseCgroupCpuMax parses Linux cgroup v2 quotas and ignores unlimited/invalid values", () => {
+    expect(parseCgroupCpuMax("400000 100000\n")).toBe(4);
+    expect(parseCgroupCpuMax("150000 100000")).toBe(2);
+    expect(parseCgroupCpuMax("50000 100000")).toBe(1);
+    expect(parseCgroupCpuMax("max 100000")).toBeUndefined();
+    expect(parseCgroupCpuMax("")).toBeUndefined();
+    expect(parseCgroupCpuMax("invalid")).toBeUndefined();
+  });
+
+  test("resolveEffectiveCpuCores clamps container oversubscription while preserving macOS behavior", () => {
+    // Proxmox LXC: host reports 56 math cores, LXCFS exposes 4 available cores
+    expect(resolveEffectiveCpuCores(56, { availableCores: 4, cgroupMaxCores: undefined })).toBe(4);
+    // Docker/systemd container: host exposes 112 CPUs, cgroup v2 quota is 4 cores
+    expect(resolveEffectiveCpuCores(56, { availableCores: 112, cgroupMaxCores: 4 })).toBe(4);
+    // Apple Silicon Mac Mini (CPU fallback): 4 P-cores (mathCores) <= 10 total logical cores -> unchanged
+    expect(resolveEffectiveCpuCores(4, { availableCores: 10, platform: "darwin" })).toBe(4);
+    // Fallback when cpuMathCores is missing/zero
+    expect(resolveEffectiveCpuCores(0, { availableCores: 16, cgroupMaxCores: undefined })).toBe(4);
   });
 });

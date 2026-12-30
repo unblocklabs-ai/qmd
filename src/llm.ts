@@ -89,7 +89,7 @@ export async function withNativeStdoutRedirectedToStderr<T>(fn: () => Promise<T>
   }
 }
 
-import { homedir } from "os";
+import { availableParallelism, homedir } from "os";
 import { dirname, join } from "path";
 import { accessSync, constants, existsSync, mkdirSync, statSync, unlinkSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from "fs";
 import { createRequire } from "node:module";
@@ -786,6 +786,69 @@ export function resolveLlamaGpuMode(
   return "auto";
 }
 
+/**
+ * Parse a Linux cgroup v2 `cpu.max` string (e.g. `"400000 100000"` or `"max 100000"`)
+ * into a whole-core ceiling, or `undefined` when unlimited / malformed.
+ */
+export function parseCgroupCpuMax(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const parts = raw.trim().split(/\s+/);
+  if (parts.length < 2 || parts[0] === "max") return undefined;
+  const quota = Number(parts[0]);
+  const period = Number(parts[1]);
+  if (!Number.isFinite(quota) || !Number.isFinite(period) || quota <= 0 || period <= 0) {
+    return undefined;
+  }
+  return Math.max(1, Math.ceil(quota / period));
+}
+
+function readLinuxCgroupCpuLimit(platform: NodeJS.Platform = process.platform): number | undefined {
+  if (platform !== "linux") return undefined;
+  try {
+    return parseCgroupCpuMax(readFileSync("/sys/fs/cgroup/cpu.max", "utf-8"));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolve usable CPU cores for llama.cpp CPU contexts.
+ *
+ * Inside Linux containers (Proxmox LXC, Docker), node-llama-cpp's `cpuMathCores`
+ * reads host sysfs topology and can report all physical host cores (e.g. 56) even
+ * when the container is restricted to 4 vCPUs, causing severe ggml spinlock
+ * thrashing. Clamping to `os.availableParallelism()` and Linux cgroup v2 `cpu.max`
+ * prevents oversubscription while leaving macOS / Apple Silicon behavior unchanged
+ * (where Metal GPU is used by default and `availableParallelism() >= cpuMathCores`).
+ */
+export function resolveEffectiveCpuCores(
+  cpuMathCores: number | undefined,
+  opts?: {
+    availableCores?: number;
+    cgroupMaxCores?: number;
+    platform?: NodeJS.Platform;
+  },
+): number {
+  const mathCores =
+    typeof cpuMathCores === "number" && Number.isFinite(cpuMathCores) && cpuMathCores > 0
+      ? Math.floor(cpuMathCores)
+      : 4;
+  const avail = opts?.availableCores ?? availableParallelism();
+  const cgroup =
+    opts && "cgroupMaxCores" in opts
+      ? opts.cgroupMaxCores
+      : readLinuxCgroupCpuLimit(opts?.platform);
+
+  let effective = mathCores;
+  if (Number.isFinite(avail) && avail > 0) {
+    effective = Math.min(effective, Math.floor(avail));
+  }
+  if (typeof cgroup === "number" && Number.isFinite(cgroup) && cgroup > 0) {
+    effective = Math.min(effective, Math.floor(cgroup));
+  }
+  return Math.max(1, effective);
+}
+
 
 /** node-llama-cpp 3.20 made LlamaContextSequence.dispose() async (llama.cpp b10361).
  * Context.onDispose fires sequence.dispose() without awaiting, so dispose the
@@ -1202,7 +1265,7 @@ export class LlamaCpp implements LLM {
     }
 
     // CPU: split cores across contexts. At least 4 threads per context.
-    const cores = llama.cpuMathCores || 4;
+    const cores = resolveEffectiveCpuCores(llama.cpuMathCores);
     const maxContexts = Math.floor(cores / 4);
     const computed = Math.max(1, Math.min(4, maxContexts));
     return resolveSafeParallelism({ gpu: false, computed });
@@ -1215,7 +1278,7 @@ export class LlamaCpp implements LLM {
   private async threadsPerContext(parallelism: number): Promise<number> {
     const llama = await this.ensureLlama();
     if (!this.isCpuOffloadForced() && llama.gpu) return 0; // GPU: let the library decide
-    const cores = llama.cpuMathCores || 4;
+    const cores = resolveEffectiveCpuCores(llama.cpuMathCores);
     return Math.max(1, Math.floor(cores / parallelism));
   }
 
