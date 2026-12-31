@@ -7,6 +7,8 @@ import {
 } from "../sync/reconcile.js";
 import { isQmdMcpPid, mcpDaemonStateFiles } from "./mcp-pid.js";
 import { embedLockPathForDb, tryAcquireEmbedLock, EMBED_LOCK_BUSY_MESSAGE } from "./embed-lock.js";
+import { computeEmbeddingSpaceFingerprint } from "../embedding/input-cache.js";
+import { checkLedgerDrift, findEmbedSpace } from "../embedding/ledger.js";
 import { fileURLToPath } from "url";
 import { basename, dirname, join as pathJoin, relative as relativePath, resolve as pathResolve } from "path";
 import { parseArgs } from "util";
@@ -3888,6 +3890,35 @@ async function showDoctor(): Promise<void> {
     }
   } catch (error) {
     doctorCheck("embedding fingerprints", false, error instanceof Error ? error.message : String(error));
+  }
+
+  try {
+    const activeSpace = findEmbedSpace(db, embedModel, computeEmbeddingSpaceFingerprint(embedModel));
+    const drift = checkLedgerDrift(db, activeSpace ? { activeSpaceId: activeSpace.id } : undefined);
+    if (!drift.ledgerPresent) {
+      doctorCheck("embedding ledger", true, `schema v${drift.schemaVersion} (legacy layout)`);
+    } else if (!drift.hasDrift) {
+      doctorCheck("embedding ledger", true, `schema v${drift.schemaVersion}; ledger and legacy tables in sync`);
+    } else {
+      const parts: string[] = [];
+      if (drift.legacyOnlyHashes.length > 0) {
+        parts.push(`${formatCount(drift.legacyOnlyHashes.length)} legacy-only`);
+      }
+      if (drift.ledgerOnlyHashes.length > 0) {
+        parts.push(`${formatCount(drift.ledgerOnlyHashes.length)} ledger-only`);
+      }
+      if (drift.mismatchedHashes.length > 0) {
+        parts.push(`${formatCount(drift.mismatchedHashes.length)} mismatched`);
+      }
+      doctorCheck(
+        "embedding ledger drift",
+        false,
+        `detected drift between doc_manifests and legacy content_vectors (${parts.join(", ")} hashes; e.g. an older binary wrote directly to this v2 index). Next: \`qmd embed --force\``,
+      );
+      nextSteps.push("Run `qmd embed --force` to resynchronize the v2 embedding ledger and legacy mirror tables.");
+    }
+  } catch (error) {
+    doctorCheck("embedding ledger", false, error instanceof Error ? error.message : String(error));
   }
 
   try {

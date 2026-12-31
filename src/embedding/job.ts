@@ -53,6 +53,20 @@ import {
   replaceDocumentEmbeddingInputs,
   type CachedEmbeddingInputEntry,
 } from "./input-cache.js";
+import {
+  commitDocumentManifest,
+  ensureEmbedSpace,
+  ensureLedgerTables,
+  findEmbedSpace,
+  gcEmbeddingLedger,
+  getDocumentAttemptCounts,
+  pruneSupersededDimensionSpaces,
+  recordDocumentManifestFailure,
+  syncLegacyMirrorForSpace,
+  type EmbedSpaceRow,
+  type LedgerChunkInput,
+  type MirrorLegacyOptions,
+} from "./ledger.js";
 
 export type EmbedFailureStage = "chunk" | "embed" | "validate";
 
@@ -138,15 +152,6 @@ export type ScopedHashProtection = {
   activeFingerprint: string;
 };
 
-type EmbedJobEmbeddingRow = {
-  hash: string;
-  seq: number;
-  pos: number;
-  embedding: Float32Array;
-  totalChunks: number;
-  chunkLen: number;
-};
-
 export type EmbedJobDeps = {
   db: Database;
   getLlm: () => LlamaCpp;
@@ -177,10 +182,6 @@ export type EmbedJobDeps = {
     signal?: AbortSignal,
     tokenizer?: Pick<LlamaCpp, "tokenize" | "detokenize">,
   ) => Promise<{ text: string; pos: number; tokens: number }[]>;
-  removeStaleEmbeddingChunks: (hash: string, model: string, fingerprint: string, protection?: ScopedHashProtection) => void;
-  insertEmbeddings: (rows: readonly EmbedJobEmbeddingRow[], model: string, embeddedAt: string, fingerprint: string, requireActiveDocument: boolean) => number;
-  insertEmbedding: (hash: string, seq: number, pos: number, embedding: Float32Array, model: string, embeddedAt: string, totalChunks: number, fingerprint: string, chunkLen: number, requireActiveDocument: boolean) => boolean;
-  removeIncompleteEmbeddings: (expectedChunksByHash: Map<string, number>, model: string) => number;
 };
 
 type ChunkItem = {
@@ -548,6 +549,7 @@ export async function runEmbedJob(
   signal?.throwIfAborted();
   const db = deps.db;
   ensureEmbeddingInputCacheTables(db);
+  ensureLedgerTables(db);
 
   const llm = deps.getLlm();
   const activeModel = llm.embedModelName ?? deps.defaultEmbedModel;
@@ -577,6 +579,9 @@ export async function runEmbedJob(
     : undefined;
   const now = new Date().toISOString();
   const encoder = new TextEncoder();
+  const embedModelUri = model;
+  const spaceFp = computeEmbeddingSpaceFingerprint(model);
+  const existingSpace = findEmbedSpace(db, model, spaceFp);
 
   // Defer clearAllEmbeddings (force) and setEmbeddingChunkStrategy until
   // after vector dimension validation succeeds (#2).
@@ -589,11 +594,52 @@ export async function runEmbedJob(
     ));
   }
 
+  // Sort pending docs by `attempts ASC, path ASC` so previously failing/poison
+  // documents sort last instead of blocking healthy documents behind them, and
+  // identify docs recovering from a prior `force: true` failure (R5-1) so they
+  // bypass stale pre-force global cache entries owned by out-of-scope docs.
+  const FORCE_FAILURE_PREFIX = "[force] ";
+  const forceRepairDocHashes = new Set<string>();
+  if (existingSpace) {
+    const attemptCounts = getDocumentAttemptCounts(db, existingSpace.id, fingerprint);
+    for (const [docHash, info] of attemptCounts) {
+      if (info.lastError?.startsWith(FORCE_FAILURE_PREFIX)) {
+        forceRepairDocHashes.add(docHash);
+      }
+    }
+    if (attemptCounts.size > 0 && docsToEmbed.length > 1) {
+      docsToEmbed = [...docsToEmbed].sort((a, b) => {
+        const attemptsA = attemptCounts.get(a.hash)?.attempts ?? 0;
+        const attemptsB = attemptCounts.get(b.hash)?.attempts ?? 0;
+        return attemptsA - attemptsB || a.path.localeCompare(b.path);
+      });
+    }
+  }
+
   if (docsToEmbed.length === 0) {
     if (options?.force) {
       deps.clearAllEmbeddings(options?.collection);
     }
     deps.setEmbeddingChunkStrategy(chunkStrategy);
+    if (!options?.force && existingSpace) {
+      // A -> B -> A model switch (Astra #9): reconcile legacy content_vectors / vectors_vec
+      // to match the already-complete active ledger space for unblock-memory & qmd doctor.
+      const existingLegacyDims = getExistingVecTableDimensions(db);
+      if (
+        existingLegacyDims !== null
+        && existingLegacyDims !== existingSpace.dimensions
+        && (!options?.collection || !deps.hasVectorsOutsideScopedClear(options.collection))
+      ) {
+        db.exec(`DROP TABLE IF EXISTS vectors_vec`);
+      }
+      syncLegacyMirrorForSpace(db, {
+        spaceId: existingSpace.id,
+        model,
+        embedFingerprint: fingerprint,
+        ensureLegacyVecTable: (dims) => deps.ensureVecTable(dims),
+        now,
+      });
+    }
     return {
       complete: true,
       stopReason: "done",
@@ -614,8 +660,6 @@ export async function runEmbedJob(
   const totalDocs = docsToEmbed.length;
   const startTime = Date.now();
   let structuralChunksOmitted = 0;
-  const embedModelUri = model;
-  const spaceFp = computeEmbeddingSpaceFingerprint(model);
 
   const runWithPool = <T>(fn: () => Promise<T>): Promise<T> =>
     typeof llm.withEmbeddingPool === "function" ? llm.withEmbeddingPool(fn) : fn();
@@ -628,9 +672,29 @@ export async function runEmbedJob(
     let totalChunks = 0;
     let vectorTableInitialized = false;
     let knownDims: number | undefined;
-    let forceClearPending = Boolean(options?.force);
+    let activeSpace: EmbedSpaceRow | null = null;
+    const getActiveSpace = (): EmbedSpaceRow | null => activeSpace;
+    let committedAnyManifest = false;
+    const isForceRun = Boolean(options?.force);
+    let forceClearPending = isForceRun;
+    let isDimensionMigrationForce = false;
+    // Tracks input keys actually persisted to `embedding_inputs` during this run
+    // so `force: true` and force-repair docs bypass pre-run stale cache entries
+    // while same-run retries/shared chunks still reuse freshly written vectors.
+    const forceRecomputedInputKeys = new Set<string>();
+    const bypassesPreRunCache = (docHash: string): boolean =>
+      isForceRun || forceRepairDocHashes.has(docHash);
+    const persistCachedInputs = (entries: readonly CachedEmbeddingInputEntry[]): void => {
+      const writtenKeys = putCachedEmbeddingInputs(db, entries, now, undefined, { requireActiveDocument: true });
+      if (isForceRun || forceRepairDocHashes.size > 0) {
+        for (const key of writtenKeys) {
+          forceRecomputedInputKeys.add(key);
+        }
+      }
+    };
     let strategyPersisted = chunkStrategy === storedChunkStrategy;
     const deferredEmptyHashes = new Set<string>();
+    const pendingFailureRecords = new Map<string, string>();
     // Astra #11: Hold newly computed semantic boundary-atom cache entries in memory while
     // `forceClearPending` is true, then flush them AFTER the deferred force clear executes.
     const pendingForceAtomEntries: CachedEmbeddingInputEntry[] = [];
@@ -641,6 +705,13 @@ export async function runEmbedJob(
     const failures = new Map<string, EmbedFailure>();
     const retryQueue = new Map<string, ChunkItem>();
     let successesSinceRetry = 0;
+
+    // Per-batch zero-dark-window state: chunks are buffered in memory per docHash
+    // and committed atomically via `commitDocumentManifest` once all chunks of a doc succeed.
+    let activeExpectedChunksByHash = new Map<string, number>();
+    let activeInputKeysByDocHash = new Map<string, Set<string>>();
+    let activeDocChunkResults = new Map<string, Map<number, { chunk: ChunkItem; embedding: Float32Array; reused: boolean }>>();
+    let activeCommittedInBatch = new Set<string>();
 
     const failureList = () => [...failures.values()];
     const activeErrorCount = () => failures.size;
@@ -690,27 +761,64 @@ export async function runEmbedJob(
       throw error;
     }
 
-    const flushPreparedHashes = (prepared: Iterable<string>, empty: Iterable<string>) => {
-      for (const hash of prepared) {
-        deps.removeStaleEmbeddingChunks(hash, model, fingerprint, scopedProtection);
-        db.prepare("DELETE FROM content_embedding_empty WHERE hash = ? AND model = ?").run(hash, model);
+    const flushPendingFailureRecords = () => {
+      if (!activeSpace || forceClearPending || pendingFailureRecords.size === 0) return;
+      for (const [docHash, errorMessage] of pendingFailureRecords) {
+        recordDocumentManifestFailure(db, {
+          docHash,
+          spaceId: activeSpace.id,
+          chunkerFp: fingerprint,
+          error: errorMessage,
+          now,
+        });
       }
-      for (const hash of empty) {
-        db.prepare(`
-          INSERT INTO content_embedding_empty (hash, model, embed_fingerprint)
-          SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM documents WHERE hash = ? AND active = 1)
-        `).run(hash, model, fingerprint, hash);
+      pendingFailureRecords.clear();
+    };
+
+    const recordDocFailureInLedger = (docHash: string, errorMessage: string) => {
+      const taggedError = bypassesPreRunCache(docHash) && !errorMessage.startsWith(FORCE_FAILURE_PREFIX)
+        ? `${FORCE_FAILURE_PREFIX}${errorMessage}`
+        : errorMessage;
+      if (activeSpace && !forceClearPending) {
+        recordDocumentManifestFailure(db, {
+          docHash,
+          spaceId: activeSpace.id,
+          chunkerFp: fingerprint,
+          error: taggedError,
+          now,
+        });
+      } else {
+        pendingFailureRecords.set(docHash, taggedError);
       }
     };
 
-    const flushDeferredEmptyHashes = () => {
-      if (deferredEmptyHashes.size === 0) return;
-      flushPreparedHashes(deferredEmptyHashes, deferredEmptyHashes);
-      // Astra #12 & Astra #1: Count deferred empty docs as completed ONLY once flushed to SQLite,
+    const commitEmptyDoc = (docHash: string) => {
+      if (!activeSpace) return;
+      const result = commitDocumentManifest(db, {
+        docHash,
+        spaceId: activeSpace.id,
+        chunkerFp: fingerprint,
+        state: "empty",
+        chunks: [],
+        now,
+        requireActiveDocument: true,
+        ...(isDimensionMigrationForce
+          ? {}
+          : { mirrorLegacy: { model, embedFingerprint: fingerprint } }),
+      });
+      if (result.committed) {
+        committedAnyManifest = true;
+      }
+      // Astra #12 & Astra #1: Count empty docs as completed ONLY once flushed to SQLite,
       // and purge any transferred cache links so empty replacements leave zero stale vectors.
+      replaceDocumentEmbeddingInputs(db, docHash, [], now);
+      completedDocHashes.add(docHash);
+    };
+
+    const flushDeferredEmptyHashes = () => {
+      if (deferredEmptyHashes.size === 0 || !activeSpace || forceClearPending) return;
       for (const hash of deferredEmptyHashes) {
-        replaceDocumentEmbeddingInputs(db, hash, [], now);
-        completedDocHashes.add(hash);
+        commitEmptyDoc(hash);
       }
       gcUnreferencedEmbeddingInputs(db);
       deferredEmptyHashes.clear();
@@ -718,30 +826,32 @@ export async function runEmbedJob(
 
     const flushPendingForceAtomEntries = () => {
       if (pendingForceAtomEntries.length === 0) return;
-      putCachedEmbeddingInputs(db, pendingForceAtomEntries, now, undefined, { requireActiveDocument: true });
+      persistCachedInputs(pendingForceAtomEntries);
       pendingForceAtomEntries.length = 0;
       pendingForceAtomVectors.clear();
     };
 
-    // Pending prepared/empty hashes for the current batch when forceClearPending defers mutation.
-    let pendingBatchPreparedHashes: string[] = [];
-    let pendingBatchEmptyHashes: string[] = [];
-
     /**
      * Execute deferred destructive mutations (`force` clear, chunkStrategy persistence,
-     * deferred empty markers, and stale vector cleanup) ONLY right before committing the
-     * first successfully inferred chunk or completing an all-empty forced run (Astra #2).
+     * space creation, and deferred empty markers) ONLY right before committing the
+     * first successfully inferred document or completing an all-empty forced run (Astra #2).
      */
     const commitDeferredMutationsBeforeWrite = () => {
       if (forceClearPending) {
         if (knownDims !== undefined) {
-          if (options?.collection && deps.hasVectorsOutsideScopedClear(options.collection)) {
-            deps.ensureVecTable(knownDims);
-            deps.clearAllEmbeddings(options.collection);
-          } else {
-            deps.clearAllEmbeddings(options?.collection);
+          // Zero-dark-window forced rebuild (Astra R3 #2): whether dimensions match or changed,
+          // never wipe existing serving manifests before replacements commit. Each document flips
+          // its own serving manifest atomically via `commitDocumentManifest`, keeping sibling docs
+          // searchable if the run aborts or a doc fails.
+          if (!isDimensionMigrationForce) {
             deps.ensureVecTable(knownDims);
           }
+          activeSpace = ensureEmbedSpace(db, {
+            modelId: model,
+            formatFp: spaceFp,
+            dimensions: knownDims,
+            now,
+          });
         } else {
           deps.clearAllEmbeddings(options?.collection);
         }
@@ -749,23 +859,20 @@ export async function runEmbedJob(
         // Astra #11: Persist semantic boundary-atom vectors computed before the deferred clear.
         flushPendingForceAtomEntries();
       }
+      if (!activeSpace && knownDims !== undefined) {
+        activeSpace = ensureEmbedSpace(db, {
+          modelId: model,
+          formatFp: spaceFp,
+          dimensions: knownDims,
+          now,
+        });
+      }
       if (!strategyPersisted) {
         deps.setEmbeddingChunkStrategy(chunkStrategy);
         strategyPersisted = true;
       }
       flushDeferredEmptyHashes();
-      if (pendingBatchPreparedHashes.length > 0 || pendingBatchEmptyHashes.length > 0) {
-        flushPreparedHashes(pendingBatchPreparedHashes, pendingBatchEmptyHashes);
-        if (pendingBatchEmptyHashes.length > 0) {
-          for (const hash of pendingBatchEmptyHashes) {
-            replaceDocumentEmbeddingInputs(db, hash, [], now);
-            completedDocHashes.add(hash);
-          }
-          gcUnreferencedEmbeddingInputs(db);
-        }
-        pendingBatchPreparedHashes = [];
-        pendingBatchEmptyHashes = [];
-      }
+      flushPendingFailureRecords();
     };
 
     const recordChunkFailure = (chunk: ChunkItem, error: EmbedError, stage: EmbedFailureStage) => {
@@ -789,29 +896,137 @@ export async function runEmbedJob(
       retryQueue.delete(key);
     };
 
+    const storeChunkVectorInBatch = (chunk: ChunkItem, embedding: Float32Array, reused: boolean) => {
+      let map = activeDocChunkResults.get(chunk.hash);
+      if (!map) {
+        map = new Map();
+        activeDocChunkResults.set(chunk.hash, map);
+      }
+      map.set(chunk.seq, { chunk, embedding, reused });
+    };
+
+    const tryCommitCompletedDoc = (docHash: string, resolvingKeys?: ReadonlySet<string>): boolean => {
+      if (signal?.aborted) return false;
+      if (activeCommittedInBatch.has(docHash)) return false;
+      const expected = activeExpectedChunksByHash.get(docHash);
+      if (expected === undefined || expected <= 0) return false;
+      const chunkMap = activeDocChunkResults.get(docHash);
+      if (!chunkMap || chunkMap.size !== expected) return false;
+      for (const [key, failure] of failures) {
+        if (failure.hash === docHash && !resolvingKeys?.has(key)) return false;
+      }
+
+      commitDeferredMutationsBeforeWrite();
+      if (!activeSpace) return false;
+
+      const ledgerChunks: LedgerChunkInput[] = [];
+      const newCacheEntries: CachedEmbeddingInputEntry[] = [];
+      let reusedCount = 0;
+
+      for (let seq = 0; seq < expected; seq++) {
+        const entry = chunkMap.get(seq);
+        if (!entry) return false;
+        ledgerChunks.push({
+          seq: entry.chunk.seq,
+          pos: entry.chunk.pos,
+          len: entry.chunk.chunkLen,
+          inputHash: entry.chunk.inputKey,
+          embedding: entry.embedding,
+        });
+        if (entry.reused) {
+          reusedCount += 1;
+        } else {
+          newCacheEntries.push({
+            inputKey: entry.chunk.inputKey,
+            spaceFp,
+            embedding: entry.embedding,
+            documentHash: docHash,
+          });
+        }
+      }
+
+      const mirrorLegacy: MirrorLegacyOptions | undefined = isDimensionMigrationForce
+        ? undefined
+        : {
+            model,
+            embedFingerprint: fingerprint,
+            ensureLegacyVecTable: (dims) => deps.ensureVecTable(dims),
+          };
+      const commitResult = commitDocumentManifest(db, {
+        docHash,
+        spaceId: activeSpace.id,
+        chunkerFp: fingerprint,
+        state: "complete",
+        chunks: ledgerChunks,
+        now,
+        requireActiveDocument: true,
+        ...(mirrorLegacy ? { mirrorLegacy } : {}),
+      });
+
+      activeCommittedInBatch.add(docHash);
+      activeDocChunkResults.delete(docHash);
+
+      if (commitResult.committed) {
+        committedAnyManifest = true;
+        completedDocHashes.add(docHash);
+        chunksEmbedded += ledgerChunks.length;
+        chunksReused += reusedCount;
+        if (newCacheEntries.length > 0) {
+          persistCachedInputs(newCacheEntries);
+        }
+        const keys = activeInputKeysByDocHash.get(docHash);
+        replaceDocumentEmbeddingInputs(db, docHash, keys ?? [], now);
+        gcUnreferencedEmbeddingInputs(db);
+        return true;
+      }
+
+      // Document was retracted mid-batch: release any cache ownership and leave 0 vectors.
+      replaceDocumentEmbeddingInputs(db, docHash, [], now);
+      gcUnreferencedEmbeddingInputs(db);
+      completedDocHashes.add(docHash);
+      return false;
+    };
+
+    const isDocReadyToCommit = (docHash: string): boolean => {
+      const expected = activeExpectedChunksByHash.get(docHash);
+      if (expected === undefined || expected <= 0) return false;
+      const chunkMap = activeDocChunkResults.get(docHash);
+      return chunkMap !== undefined && chunkMap.size === expected;
+    };
+
     const ensureVectorTableReady = async (): Promise<boolean> => {
       if (vectorTableInitialized) return true;
 
       // Astra #4: Only skip live dimension probing on incremental runs when NEITHER
-      // `force: true` NOR a chunk-strategy change is pending, AND existing `vectors_vec`
+      // `force: true` NOR a chunk-strategy change is pending, AND existing space/vec
       // dimensions are already verified for this exact space/model.
       const existingDims = getExistingVecTableDimensions(db);
-      if (
-        existingDims !== null
-        && !forceClearPending
-        && strategyPersisted
-        && (hasCachedSpaceDimensions(db, spaceFp, existingDims) || hasModelVectorsInDb(db, model))
-      ) {
-        knownDims = existingDims;
+      const canReuseExistingDims = !forceClearPending && strategyPersisted && (
+        (existingSpace !== null && (existingDims === null || existingDims === existingSpace.dimensions))
+        || (
+          existingDims !== null
+          && (hasCachedSpaceDimensions(db, spaceFp, existingDims) || hasModelVectorsInDb(db, model))
+        )
+      );
+      if (canReuseExistingDims) {
+        const verifiedDims = existingSpace?.dimensions ?? existingDims!;
+        knownDims = verifiedDims;
+        activeSpace = ensureEmbedSpace(db, {
+          modelId: model,
+          formatFp: spaceFp,
+          dimensions: verifiedDims,
+          now,
+        });
         vectorTableInitialized = true;
         flushDeferredEmptyHashes();
+        flushPendingFailureRecords();
         return true;
       }
 
       // Constant-string dimension probe: never uses document 0's chunk so a poison
       // first document cannot kill the entire embed run (#7 / F7).
       // Astra #2: Validate dimensions here WITHOUT running `clearAllEmbeddings` yet —
-      // force clear is deferred until right before committing the first successful chunk.
+      // force clear is deferred until right before committing the first successful doc.
       try {
         const probeText = formatDocForEmbedding(DIMENSION_PROBE_TEXT, undefined, embedModelUri);
         const probeResult = await embedSingleStrict(session, llm, probeText, { model });
@@ -822,13 +1037,31 @@ export async function runEmbedJob(
           return false;
         }
         if (forceClearPending) {
+          const hasDifferentSpace = existingSpace !== null && existingSpace.dimensions !== dims;
+          const hasDifferentLegacyVec = existingDims !== null && existingDims !== dims;
           if (options?.collection && deps.hasVectorsOutsideScopedClear(options.collection)) {
-            // Other collections keep vectors_vec alive; validate dimension compatibility now.
+            // Other collections keep vectors_vec/spaces alive; validate dimension compatibility now.
             deps.ensureVecTable(dims);
+            if (hasDifferentSpace) {
+              throw new Error(
+                `Embedding dimension mismatch: existing vectors are ${existingSpace.dimensions}d but the current model produces ${dims}d. ` +
+                `Run 'qmd embed -f' to re-embed with the new model.`,
+              );
+            }
+          } else if (hasDifferentSpace || hasDifferentLegacyVec) {
+            // Astra #2: Non-destructive forced dimension migration builds a fresh space
+            // alongside the live old space until all documents succeed.
+            isDimensionMigrationForce = true;
           }
-          // Unscoped / sole-collection force defers drop+recreate until first successful write.
+          // Unscoped / sole-collection force defers mutation until first successful write.
         } else {
           deps.ensureVecTable(dims);
+          activeSpace = ensureEmbedSpace(db, {
+            modelId: model,
+            formatFp: spaceFp,
+            dimensions: dims,
+            now,
+          });
         }
         knownDims = dims;
         vectorTableInitialized = true;
@@ -838,6 +1071,7 @@ export async function runEmbedJob(
             strategyPersisted = true;
           }
           flushDeferredEmptyHashes();
+          flushPendingFailureRecords();
         }
         return true;
       } catch (error) {
@@ -862,33 +1096,42 @@ export async function runEmbedJob(
       try {
         const result = await embedSingleStrict(session, llm, chunk.formattedText, { model });
         if (signal?.aborted) return "abort";
-        commitDeferredMutationsBeforeWrite();
         const vec = new Float32Array(result.embedding);
-        let inserted: boolean;
-        try {
-          inserted = deps.insertEmbedding(
-            chunk.hash, chunk.seq, chunk.pos, vec, model, now,
-            chunk.expectedTotalChunks, fingerprint, chunk.chunkLen, true,
+        if (knownDims !== undefined && vec.length !== knownDims) {
+          recordChunkFailure(
+            chunk,
+            new EmbedError(
+              "input_rejected",
+              `Chunk embedding dimension ${vec.length} does not match space (${knownDims}d).`,
+            ),
+            "validate",
           );
-        } catch (writeError) {
-          recordChunkFailure(chunk, toEmbedError(writeError, "input_rejected"), "validate");
           return "failed";
         }
-        if (inserted) {
-          chunksEmbedded++;
-          successesSinceRetry++;
-          putCachedEmbeddingInputs(
-            db,
-            [{ inputKey: chunk.inputKey, spaceFp, embedding: vec, documentHash: chunk.hash }],
-            now,
-            undefined,
-            { requireActiveDocument: true },
-          );
+        // Fable #2: Persist freshly inferred chunk immediately into `embedding_inputs`
+        // (when not awaiting a deferred force clear) so interrupted/partial docs resume from cache.
+        if (!forceClearPending) {
+          persistCachedInputs([{ inputKey: chunk.inputKey, spaceFp, embedding: vec, documentHash: chunk.hash }]);
+        }
+        storeChunkVectorInBatch(chunk, vec, false);
+        successesSinceRetry++;
+        // Astra #3: Do NOT clear this chunk's failure/attempt count until publication succeeds
+        // when the doc is ready to commit, so persistent write errors honor chunkRetries.
+        if (isDocReadyToCommit(chunk.hash)) {
+          try {
+            tryCommitCompletedDoc(chunk.hash, new Set([chunkKey(chunk)]));
+          } catch (writeError) {
+            if (isDimensionMismatchError(writeError)) throw writeError;
+            if (isEmbedError(writeError) && writeError.code === "model_mismatch") throw writeError;
+            recordChunkFailure(chunk, toEmbedError(writeError, "input_rejected"), "validate");
+            return "failed";
+          }
         }
         clearChunkFailure(chunk);
         return "ok";
       } catch (error) {
         if (signal?.aborted) return "abort";
+        if (isDimensionMismatchError(error)) throw error;
         if (isEmbedError(error) && error.code === "model_mismatch") throw error;
         if (!session.isValid) {
           stopReason = "deadline";
@@ -941,10 +1184,14 @@ export async function runEmbedJob(
       const batchDocs = deps.getEmbeddingDocsForBatch(batchMeta);
       const batchChunks: ChunkItem[] = [];
       const expectedChunksByHash = new Map<string, number>();
-      const preparedDocHashes: string[] = [];
       const emptyDocHashes: string[] = [];
       const inputKeysByDocHash = new Map<string, Set<string>>();
       const batchBytes = batchMeta.reduce((sum, doc) => sum + Math.max(0, doc.bytes), 0);
+
+      activeExpectedChunksByHash = expectedChunksByHash;
+      activeInputKeysByDocHash = inputKeysByDocHash;
+      activeDocChunkResults = new Map();
+      activeCommittedInBatch = new Set();
 
       for (const doc of batchDocs) {
         signal?.throwIfAborted();
@@ -1007,9 +1254,12 @@ export async function runEmbedJob(
                   const keys = formatted.map(text => computeEmbeddingInputKey(spaceFp, text));
                   for (const key of keys) docInputKeys.add(key);
 
-                  const cached = forceClearPending
+                  const lookupKeys = bypassesPreRunCache(doc.hash)
+                    ? keys.filter(key => forceRecomputedInputKeys.has(key))
+                    : keys;
+                  const cached = forceClearPending || lookupKeys.length === 0
                     ? new Map<string, Float32Array>()
-                    : lookupCachedEmbeddingInputs(db, spaceFp, keys, knownDims);
+                    : lookupCachedEmbeddingInputs(db, spaceFp, lookupKeys, knownDims);
                   const missFormatted: string[] = [];
                   const missKeys: string[] = [];
                   const seenMissKey = new Set<string>();
@@ -1044,7 +1294,7 @@ export async function runEmbedJob(
                         pendingForceAtomVectors.set(entry.inputKey, entry.embedding);
                       }
                     } else {
-                      putCachedEmbeddingInputs(db, entriesToCache, now, undefined, { requireActiveDocument: true });
+                      persistCachedInputs(entriesToCache);
                     }
                   }
 
@@ -1076,7 +1326,6 @@ export async function runEmbedJob(
             break;
           }
 
-          preparedDocHashes.push(doc.hash);
           if (chunks.length === 0) {
             emptyDocHashes.push(doc.hash);
           }
@@ -1124,6 +1373,7 @@ export async function runEmbedJob(
           }
 
           // Document-local chunking failure (#7 / F7): isolate and continue remaining docs.
+          const reason = reasonFromError(embedError);
           failures.set(`${doc.hash}:-1`, {
             hash: doc.hash,
             path: doc.path,
@@ -1131,9 +1381,10 @@ export async function runEmbedJob(
             stage: "chunk",
             seq: -1,
             attempts: 1,
-            reason: reasonFromError(embedError),
+            reason,
           });
           failedDocHashes.add(doc.hash);
+          recordDocFailureInLedger(doc.hash, reason);
         }
       }
 
@@ -1152,14 +1403,12 @@ export async function runEmbedJob(
 
       if (batchChunks.length === 0) {
         if (emptyDocHashes.length > 0) {
-          if (!vectorTableInitialized || forceClearPending) {
+          if (!vectorTableInitialized || forceClearPending || !activeSpace) {
             // Astra #12: Buffer without counting in `completedDocHashes` until flushed.
             for (const hash of emptyDocHashes) deferredEmptyHashes.add(hash);
           } else {
-            flushPreparedHashes(preparedDocHashes, emptyDocHashes);
             for (const hash of emptyDocHashes) {
-              replaceDocumentEmbeddingInputs(db, hash, [], now);
-              completedDocHashes.add(hash);
+              commitEmptyDoc(hash);
             }
             gcUnreferencedEmbeddingInputs(db);
           }
@@ -1177,17 +1426,15 @@ export async function runEmbedJob(
         continue;
       }
 
-      // Clean stale vectors and empty markers now when not deferring a force clear;
-      // when `forceClearPending` is true, hold until first successful chunk inference (Astra #2).
-      if (forceClearPending) {
-        pendingBatchPreparedHashes = [...preparedDocHashes];
-        pendingBatchEmptyHashes = [...emptyDocHashes];
-      } else {
-        flushPreparedHashes(preparedDocHashes, emptyDocHashes);
-        if (emptyDocHashes.length > 0) {
+      // Zero-dark-window commits: do NOT delete old serving chunks before replacement!
+      // Empty docs in this batch commit via `commitDocumentManifest(..., state: "empty")`
+      // immediately when `!forceClearPending`, or defer until first write on `force: true`.
+      if (emptyDocHashes.length > 0) {
+        if (forceClearPending || !activeSpace) {
+          for (const hash of emptyDocHashes) deferredEmptyHashes.add(hash);
+        } else {
           for (const hash of emptyDocHashes) {
-            replaceDocumentEmbeddingInputs(db, hash, [], now);
-            completedDocHashes.add(hash);
+            commitEmptyDoc(hash);
           }
           gcUnreferencedEmbeddingInputs(db);
         }
@@ -1197,20 +1444,25 @@ export async function runEmbedJob(
       let batchChunkBytesProcessed = 0;
 
       // U1: Consult `embedding_inputs` BEFORE calling `embedBatch` for final chunk embeddings.
-      // When `forceClearPending` is true, bypass pre-clear cache so force actually re-embeds.
-      const cachedChunkVectors = forceClearPending
+      // During `force: true` or force-failure recovery (R5-1), bypass pre-run cache entries
+      // (even if owned by another out-of-scope document) while allowing within-run reuse.
+      const chunkLookupKeys = batchChunks
+        .filter(c => !bypassesPreRunCache(c.hash) || forceRecomputedInputKeys.has(c.inputKey))
+        .map(c => c.inputKey);
+      const cachedChunkVectors = forceClearPending || chunkLookupKeys.length === 0
         ? new Map<string, Float32Array>()
         : lookupCachedEmbeddingInputs(
             db,
             spaceFp,
-            batchChunks.map(c => c.inputKey),
+            chunkLookupKeys,
             knownDims,
           );
 
       const cachedChunks: { chunk: ChunkItem; embedding: Float32Array }[] = [];
       const missChunks: ChunkItem[] = [];
       for (const chunk of batchChunks) {
-        const hit = cachedChunkVectors.get(chunk.inputKey);
+        const canReuse = !bypassesPreRunCache(chunk.hash) || forceRecomputedInputKeys.has(chunk.inputKey);
+        const hit = canReuse ? cachedChunkVectors.get(chunk.inputKey) : undefined;
         if (hit) {
           cachedChunks.push({ chunk, embedding: hit });
         } else {
@@ -1218,29 +1470,40 @@ export async function runEmbedJob(
         }
       }
 
-      // Persist all cache-reused chunks without invoking the model.
+      // Buffer all cache-reused chunks and atomically commit any doc already 100% satisfied from cache.
+      // Astra #11: Isolate per-document write failures so one bad cache-hit doc never aborts sibling docs.
       if (cachedChunks.length > 0) {
-        for (let start = 0; start < cachedChunks.length; start += commitGroupSize) {
+        const touchedCachedDocs = new Set<string>();
+        const representativeCachedChunkByDoc = new Map<string, ChunkItem>();
+        for (const { chunk, embedding } of cachedChunks) {
           if (signal?.aborted) break;
-          const group = cachedChunks.slice(start, start + commitGroupSize);
-          const inserted = deps.insertEmbeddings(
-            group.map(({ chunk, embedding }) => ({
-              hash: chunk.hash,
-              seq: chunk.seq,
-              pos: chunk.pos,
-              embedding,
-              totalChunks: chunk.expectedTotalChunks,
-              chunkLen: chunk.chunkLen,
-            })),
-            model,
-            now,
-            fingerprint,
-            true,
-          );
-          chunksEmbedded += inserted;
-          chunksReused += inserted;
-          for (const { chunk } of group) {
-            batchChunkBytesProcessed += chunk.bytes;
+          storeChunkVectorInBatch(chunk, embedding, true);
+          touchedCachedDocs.add(chunk.hash);
+          if (!representativeCachedChunkByDoc.has(chunk.hash)) {
+            representativeCachedChunkByDoc.set(chunk.hash, chunk);
+          }
+          batchChunkBytesProcessed += chunk.bytes;
+        }
+        for (const docHash of touchedCachedDocs) {
+          if (signal?.aborted) break;
+          try {
+            tryCommitCompletedDoc(docHash);
+          } catch (writeError) {
+            if (isDimensionMismatchError(writeError)) throw writeError;
+            if (isEmbedError(writeError) && writeError.code === "model_mismatch") throw writeError;
+            const fallbackChunk = representativeCachedChunkByDoc.get(docHash)!;
+            const embedError = toEmbedError(writeError, "input_rejected");
+            const key = chunkKey(fallbackChunk);
+            const previous = failures.get(key);
+            failures.set(key, {
+              hash: fallbackChunk.hash,
+              path: fallbackChunk.path,
+              error: embedError,
+              stage: "validate",
+              seq: fallbackChunk.seq,
+              attempts: (previous?.attempts ?? 0) + 1,
+              reason: reasonFromError(embedError),
+            });
           }
         }
       }
@@ -1264,8 +1527,9 @@ export async function runEmbedJob(
           const items = await embedBatchWithDetails(session, llm, texts, { model });
           if (signal?.aborted) break;
 
-          const rowsToInsert: EmbedJobEmbeddingRow[] = [];
-          const cacheEntries: CachedEmbeddingInputEntry[] = [];
+          const touchedDocs = new Set<string>();
+          const succeededChunksByDoc = new Map<string, ChunkItem[]>();
+          const freshCacheEntries: CachedEmbeddingInputEntry[] = [];
           let sawBackendUnavailable = false;
           let modelMismatchError: EmbedError | null = null;
 
@@ -1274,50 +1538,76 @@ export async function runEmbedJob(
             const item = items[i];
             if (item?.ok) {
               const vec = new Float32Array(item.result.embedding);
-              rowsToInsert.push({
-                hash: chunk.hash,
-                seq: chunk.seq,
-                pos: chunk.pos,
-                embedding: vec,
-                totalChunks: chunk.expectedTotalChunks,
-                chunkLen: chunk.chunkLen,
-              });
-              cacheEntries.push({ inputKey: chunk.inputKey, spaceFp, embedding: vec, documentHash: chunk.hash });
+              if (knownDims !== undefined && vec.length !== knownDims) {
+                recordChunkFailure(
+                  chunk,
+                  new EmbedError(
+                    "input_rejected",
+                    `Chunk embedding dimension ${vec.length} does not match space (${knownDims}d).`,
+                  ),
+                  "validate",
+                );
+              } else {
+                storeChunkVectorInBatch(chunk, vec, false);
+                freshCacheEntries.push({
+                  inputKey: chunk.inputKey,
+                  spaceFp,
+                  embedding: vec,
+                  documentHash: chunk.hash,
+                });
+                let docChunks = succeededChunksByDoc.get(chunk.hash);
+                if (!docChunks) {
+                  docChunks = [];
+                  succeededChunksByDoc.set(chunk.hash, docChunks);
+                }
+                docChunks.push(chunk);
+                successesSinceRetry++;
+                touchedDocs.add(chunk.hash);
+              }
             } else {
               const err = item?.error ?? new EmbedError("input_rejected", "batch embedding returned no vector");
               if (err.code === "model_mismatch") {
                 modelMismatchError = err;
               } else if (err.code === "backend_unavailable") {
                 sawBackendUnavailable = true;
+              } else {
+                recordChunkFailure(chunk, err, "embed");
               }
             }
+            batchChunkBytesProcessed += chunk.bytes;
           }
 
           if (modelMismatchError) {
             throw modelMismatchError;
           }
 
-          if (rowsToInsert.length > 0) {
-            commitDeferredMutationsBeforeWrite();
-            const inserted = deps.insertEmbeddings(rowsToInsert, model, now, fingerprint, true);
-            chunksEmbedded += inserted;
-            successesSinceRetry += inserted;
-            if (inserted > 0) {
-              // Astra #1: Only persist cache rows for documents still active in `documents`.
-              putCachedEmbeddingInputs(db, cacheEntries, now, undefined, { requireActiveDocument: true });
-            }
+          // Fable #2: Immediately persist freshly inferred chunks into `embedding_inputs`
+          // (when not awaiting a deferred force clear) so interrupted/partial docs reuse them on retry.
+          if (freshCacheEntries.length > 0 && !forceClearPending) {
+            persistCachedInputs(freshCacheEntries);
           }
 
-          for (let i = 0; i < chunkBatch.length; i++) {
-            const chunk = chunkBatch[i]!;
-            const item = items[i];
-            if (item?.ok) {
-              clearChunkFailure(chunk);
-            } else if (!sawBackendUnavailable) {
-              const err = item?.error ?? new EmbedError("input_rejected", "batch embedding returned no vector");
-              recordChunkFailure(chunk, err, "embed");
+          for (const docHash of touchedDocs) {
+            if (signal?.aborted) break;
+            const docSucceededChunks = succeededChunksByDoc.get(docHash) ?? [];
+            const resolvingKeys = new Set(docSucceededChunks.map(chunkKey));
+            if (isDocReadyToCommit(docHash)) {
+              try {
+                tryCommitCompletedDoc(docHash, resolvingKeys);
+                for (const chunk of docSucceededChunks) {
+                  clearChunkFailure(chunk);
+                }
+              } catch (writeError) {
+                if (isDimensionMismatchError(writeError)) throw writeError;
+                if (isEmbedError(writeError) && writeError.code === "model_mismatch") throw writeError;
+                const fallbackChunk = docSucceededChunks[0] ?? chunkBatch.find(c => c.hash === docHash)!;
+                recordChunkFailure(fallbackChunk, toEmbedError(writeError, "input_rejected"), "validate");
+              }
+            } else {
+              for (const chunk of docSucceededChunks) {
+                clearChunkFailure(chunk);
+              }
             }
-            batchChunkBytesProcessed += chunk.bytes;
           }
 
           if (sawBackendUnavailable) {
@@ -1368,44 +1658,24 @@ export async function runEmbedJob(
         await retryFailedChunks(true);
       }
 
-      // Clean up partial vectors for any incomplete document in this batch
-      // (skip when forceClearPending is still true — nothing was written for this run).
-      if (!forceClearPending) {
-        const removedPartialChunks = deps.removeIncompleteEmbeddings(expectedChunksByHash, model);
-        if (removedPartialChunks > 0) {
-          chunksEmbedded = Math.max(0, chunksEmbedded - removedPartialChunks);
-        }
-      }
-
-      // Finalize per-doc completion vs failure status and replace `document_embedding_inputs`
-      // with the exact used keys so obsolete chunks from edits are immediately GC'd (Fable #1 / Astra #1).
-      const countDocChunksStmt = db.prepare(`
-        SELECT COUNT(*) AS count
-        FROM content_vectors
-        WHERE hash = ? AND model = ? AND embed_fingerprint = ?
-      `);
+      // Finalize any uncommitted documents in this batch:
+      // - Documents with active failures record failure + increment `attempts` in `doc_manifests`
+      //   WITHOUT touching any prior `serving = 1` manifest.
+      // - Documents retracted mid-batch release any cache ownership immediately.
       const activeDocStmt = db.prepare(`SELECT 1 FROM documents WHERE hash = ? AND active = 1 LIMIT 1`);
-      let replacedAnyOwnership = false;
+      let releasedAnyRetracted = false;
 
       for (const [docHash, expectedChunks] of expectedChunksByHash) {
-        if (expectedChunks === 0) {
-          if (!forceClearPending && !deferredEmptyHashes.has(docHash)) {
-            replaceDocumentEmbeddingInputs(db, docHash, [], now);
-            replacedAnyOwnership = true;
-          }
-          continue;
-        }
+        if (expectedChunks === 0) continue;
+        if (activeCommittedInBatch.has(docHash)) continue;
+
+        const docFailure = [...failures.values()].find(f => f.hash === docHash);
         const isStillActive = activeDocStmt.get(docHash) != null;
-        const hasDocFailure = [...failures.values()].some(f => f.hash === docHash);
-        const storedCount = forceClearPending
-          ? 0
-          : (countDocChunksStmt.get(docHash, model, fingerprint) as { count: number }).count;
 
         if (!isStillActive) {
-          // Document was retracted mid-batch: release any links and immediately purge unreferenced rows.
           replaceDocumentEmbeddingInputs(db, docHash, [], now);
-          replacedAnyOwnership = true;
-          if (!hasDocFailure) {
+          releasedAnyRetracted = true;
+          if (!docFailure) {
             completedDocHashes.add(docHash);
           } else {
             failedDocHashes.add(docHash);
@@ -1413,27 +1683,21 @@ export async function runEmbedJob(
           continue;
         }
 
-        if (!hasDocFailure && storedCount === expectedChunks) {
-          completedDocHashes.add(docHash);
-          const keys = inputKeysByDocHash.get(docHash);
-          replaceDocumentEmbeddingInputs(db, docHash, keys ?? [], now);
-          replacedAnyOwnership = true;
-        } else if (hasDocFailure) {
+        if (docFailure) {
           failedDocHashes.add(docHash);
+          recordDocFailureInLedger(docHash, docFailure.reason);
         }
       }
 
-      if (replacedAnyOwnership) {
+      // Clear exhausted retry items belonging to this batch so later batches don't revisit them.
+      for (const [key, chunk] of [...retryQueue]) {
+        if (expectedChunksByHash.has(chunk.hash)) {
+          retryQueue.delete(key);
+        }
+      }
+
+      if (releasedAnyRetracted) {
         gcUnreferencedEmbeddingInputs(db);
-      }
-
-      // Discard batch-scoped pending buffers if force clear never fired for this batch.
-      if (forceClearPending) {
-        for (const hash of pendingBatchEmptyHashes) {
-          deferredEmptyHashes.add(hash);
-        }
-        pendingBatchPreparedHashes = [];
-        pendingBatchEmptyHashes = [];
       }
 
       signal?.throwIfAborted();
@@ -1456,8 +1720,84 @@ export async function runEmbedJob(
     // failed, or at least one non-empty document succeeded — Astra #2 / #5 / #12).
     if (stopReason === "done" && !signal?.aborted) {
       const canFinalizeDeferred = failedDocHashes.size === 0 || completedDocHashes.size > 0;
-      if (canFinalizeDeferred) {
-        commitDeferredMutationsBeforeWrite();
+      if (canFinalizeDeferred && (deferredEmptyHashes.size > 0 || forceClearPending || !strategyPersisted)) {
+        if (deferredEmptyHashes.size > 0 && !vectorTableInitialized) {
+          await ensureVectorTableReady();
+        }
+        if (stopReason === "done" && !signal?.aborted) {
+          commitDeferredMutationsBeforeWrite();
+        }
+      }
+      if (pendingFailureRecords.size > 0 && !activeSpace && !forceClearPending && stopReason === "done" && !signal?.aborted) {
+        const ready = await ensureVectorTableReady();
+        if (ready) {
+          flushPendingFailureRecords();
+        }
+      }
+      // Astra R5-2: On an all-failed same-space, same-strategy `force: true` rebuild,
+      // persist `[force] ...` failure markers onto the existing serving manifests without
+      // clearing `state = 'complete'` or `serving = 1`. Existing vectors stay searchable
+      // AND follow-up non-force `qmd embed` discovers the failed docs and bypasses stale cache.
+      if (
+        pendingFailureRecords.size > 0
+        && forceClearPending
+        && existingSpace !== null
+        && !isDimensionMigrationForce
+        && strategyPersisted
+      ) {
+        for (const [docHash, errorMessage] of pendingFailureRecords) {
+          recordDocumentManifestFailure(db, {
+            docHash,
+            spaceId: existingSpace.id,
+            chunkerFp: fingerprint,
+            error: errorMessage,
+            now,
+          });
+        }
+        pendingFailureRecords.clear();
+      }
+    }
+
+    // Reclaim any superseded chunk_vectors/vec_s<id> rows from replaced manifests.
+    if (committedAnyManifest) {
+      gcEmbeddingLedger(db);
+    }
+
+    // Astra #2 & Astra #9: Once a run finishes cleanly with 0 failures and 0 remaining
+    // docs, retire any superseded dimension spaces for (model, spaceFp) and reconcile
+    // legacy content_vectors / vectors_vec to match `activeSpace`.
+    const finalizedSpace = getActiveSpace();
+    if (
+      stopReason === "done"
+      && !signal?.aborted
+      && finalizedSpace !== null
+      && failedDocHashes.size === 0
+      && completedDocHashes.size === totalDocs
+    ) {
+      const noOtherCollectionsBlocked = !options?.collection || !deps.hasVectorsOutsideScopedClear(options.collection);
+      if (noOtherCollectionsBlocked && deps.getPendingEmbeddingDocs(undefined, model, chunkStrategy).length === 0) {
+        const prunedSpaces = pruneSupersededDimensionSpaces(db, finalizedSpace.id, model, spaceFp);
+        if (prunedSpaces > 0 || isDimensionMigrationForce) {
+          const legacyDims = getExistingVecTableDimensions(db);
+          if (legacyDims !== null && legacyDims !== finalizedSpace.dimensions) {
+            db.exec(`DROP TABLE IF EXISTS vectors_vec`);
+          }
+          syncLegacyMirrorForSpace(db, {
+            spaceId: finalizedSpace.id,
+            model,
+            embedFingerprint: fingerprint,
+            ensureLegacyVecTable: (dims) => deps.ensureVecTable(dims),
+            now,
+          });
+        } else if (!options?.collection) {
+          syncLegacyMirrorForSpace(db, {
+            spaceId: finalizedSpace.id,
+            model,
+            embedFingerprint: fingerprint,
+            ensureLegacyVecTable: (dims) => deps.ensureVecTable(dims),
+            now,
+          });
+        }
       }
     }
 

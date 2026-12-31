@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { finishSuccessfulCliCommand } from "../src/cli/qmd.ts";
 import { LlamaCpp, isDarwinMetalMitigationActive } from "../src/llm.ts";
+import { EmbeddingContextPool } from "../src/embedding/pool.ts";
 
 describe("CLI successful-exit lifecycle", () => {
   test("exits 0 after successful output when post-output LLM cleanup fails", async () => {
@@ -87,8 +88,11 @@ describe("CLI successful-exit lifecycle", () => {
       },
     });
 
+    const embedPool = new EmbeddingContextPool<{ dispose: () => Promise<void> }>();
+    await embedPool.ensureSolo(async () => disposable("embed-context"), 1);
+
     Object.assign(llm, {
-      embedContexts: [disposable("embed-context")],
+      embedPool,
       rerankContexts: [disposable("rerank-context")],
       embedModel: disposable("embed-model"),
       generateModel: disposable("generate-model"),

@@ -12,6 +12,7 @@ import {
   getEmbeddingChunkStrategy,
   getEmbeddingFingerprint,
   getStoredChunkSpans,
+  hasVectorIndex,
   normalizeCjkForFTS,
   searchRankedFTS,
   type Store,
@@ -116,7 +117,7 @@ export async function discoverCandidates(store: Store, options: CandidateDiscove
     if (!candidates.has(key)) candidates.set(key, { ...hit, method, rank });
   };
   if (options.lane === "vec") {
-    if (!store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'").get()) return [];
+    if (!hasVectorIndex(store.db)) return [];
     options.hooks?.onEmbedStart?.(1);
     const start = performance.now();
     const embedModel = (store.llm ?? getDefaultLlamaCpp()).embedModelName;

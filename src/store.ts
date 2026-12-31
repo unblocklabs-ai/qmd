@@ -70,11 +70,27 @@ import { EmbedError, isEmbedError } from "./errors.js";
 import {
   clearAllEmbeddingInputs,
   cleanupInactiveEmbeddingInputs,
+  computeEmbeddingSpaceFingerprint,
   ensureEmbeddingInputCacheTables,
   gcUnreferencedEmbeddingInputs,
   releaseDocumentEmbeddingInputs,
   transferDocumentEmbeddingInputs,
 } from "./embedding/input-cache.js";
+import {
+  LEDGER_SCHEMA_VERSION,
+  assertSchemaVersionSupported,
+  findEmbedSpace,
+  gcEmbeddingLedger,
+  getLedgerSchemaVersion,
+  getServingManifestSpans,
+  hasLedgerTables,
+  migrateToEmbeddingLedger,
+  removePreMigrationBackup,
+  scanLedgerSpaceVectors,
+  spaceVecTableName,
+  type EmbedSpaceRow,
+  type LedgerVectorMatch,
+} from "./embedding/ledger.js";
 import {
   runEmbedJob,
   type EmbedFailure,
@@ -1101,9 +1117,10 @@ const CJK_CHAR_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\
 const CJK_RUN_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
 const FTS_CJK_NORMALIZED_VERSION = "1";
 
-// Bump when any FTS sync trigger body in applyFtsSyncTriggers changes, so the
-// new definition is reapplied to existing databases on next open.
-const STORE_SCHEMA_VERSION = 1;
+// Schema version 1 introduced single-write FTS sync triggers; schema version 2
+// introduces the Phase 4 embedding ledger (`LEDGER_SCHEMA_VERSION`).
+const FTS_TRIGGERS_SCHEMA_VERSION = 1;
+const STORE_SCHEMA_VERSION = LEDGER_SCHEMA_VERSION;
 
 /**
  * FTS5's unicode61 tokenizer does not segment CJK text into searchable words.
@@ -1129,12 +1146,6 @@ function sanitizeFTS5Phrase(phrase: string): string {
   // Split internal punctuation separators (., /, :, @, -, etc.) into adjacent
   // phrase tokens matching how the porter unicode61 tokenizer indexes them (#757, #9).
   return splitPunctuatedTerm(phrase).join(' ');
-}
-
-function getUserVersion(db: Database): number {
-  const row = db.prepare(`PRAGMA user_version`).get() as Record<string, number> | undefined;
-  const value = row ? Object.values(row)[0] : 0;
-  return typeof value === "number" ? value : Number(value) || 0;
 }
 
 // Single-write FTS (B8): TypeScript write helpers populate CJK-normalized FTS rows
@@ -1163,7 +1174,7 @@ function installFtsSyncTriggers(db: Database): void {
 }
 
 function ftsSyncTriggersAreCurrent(db: Database): boolean {
-  if (getUserVersion(db) < STORE_SCHEMA_VERSION) return false;
+  if (getLedgerSchemaVersion(db) < FTS_TRIGGERS_SCHEMA_VERSION) return false;
   const rows = db.prepare(
     `SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'documents'`
   ).all() as { name: string }[];
@@ -1180,8 +1191,8 @@ function applyFtsSyncTriggers(db: Database): void {
   try {
     if (!ftsSyncTriggersAreCurrent(db)) {
       installFtsSyncTriggers(db);
-      if (getUserVersion(db) < STORE_SCHEMA_VERSION) {
-        db.exec(`PRAGMA user_version = ${STORE_SCHEMA_VERSION}`);
+      if (getLedgerSchemaVersion(db) < FTS_TRIGGERS_SCHEMA_VERSION) {
+        db.exec(`PRAGMA user_version = ${FTS_TRIGGERS_SCHEMA_VERSION}`);
       }
     }
     db.exec(`COMMIT`);
@@ -1279,7 +1290,7 @@ function ensureDocumentsFtsSchema(db: Database): void {
         // recreateDocumentsFts dropped the sync triggers. applyFtsSyncTriggers
         // only reinstalls them when user_version is stale, so a DB that already
         // has the current user_version would otherwise be left untriggered.
-        if (getUserVersion(db) >= STORE_SCHEMA_VERSION) {
+        if (getLedgerSchemaVersion(db) >= FTS_TRIGGERS_SCHEMA_VERSION) {
           installFtsSyncTriggers(db);
         }
       } else {
@@ -1402,7 +1413,15 @@ function rebuildFTSForCjkNormalization(db: Database): void {
   }
 }
 
-function initializeDatabase(db: Database): void {
+const dbPathByConnection = new WeakMap<Database, string>();
+
+function initializeDatabase(db: Database, dbPath?: string): void {
+  if (dbPath) {
+    dbPathByConnection.set(db, dbPath);
+  }
+  // Forward-compat gate: refuse writes on DBs written by a newer QMD schema version.
+  assertSchemaVersionSupported(db, STORE_SCHEMA_VERSION);
+
   try {
     loadSqliteVec(db);
     verifySqliteVecLoaded(db);
@@ -1530,6 +1549,16 @@ function initializeDatabase(db: Database): void {
   applyFtsSyncTriggers(db);
 
   rebuildFTSForCjkNormalization(db);
+
+  // Phase 4 v1 -> v2 embedding ledger migration (creates <dbPath>.pre-v2.bak on
+  // disk when migrating v1 vectors, backfills embed_spaces/chunk_vectors/vec_s<id>/
+  // doc_manifests/manifest_chunks, keeps legacy tables intact, sets user_version = 2).
+  migrateToEmbeddingLedger(db, {
+    dbPath,
+    resolveFormatFp: computeEmbeddingSpaceFingerprint,
+    isSemanticFingerprint: (modelId, embedFingerprint) =>
+      embedFingerprint !== "" && embedFingerprint === getEmbeddingFingerprint(modelId, "semantic"),
+  });
 }
 
 // =============================================================================
@@ -2036,6 +2065,33 @@ export function getStoredChunkSpans(
   hash: string,
   options?: { model?: string; fingerprint?: string; doc?: string },
 ): { pos: number; chunk_len: number }[] {
+  if (hasLedgerTables(db)) {
+    let spaceId: number | undefined;
+    let shouldCheckLedger = true;
+    if (options?.model !== undefined) {
+      const space = findEmbedSpace(db, options.model, computeEmbeddingSpaceFingerprint(options.model));
+      if (space) {
+        spaceId = space.id;
+      } else {
+        shouldCheckLedger = false;
+      }
+    }
+    if (shouldCheckLedger) {
+      const ledgerSpans = getServingManifestSpans(db, hash, spaceId);
+      if (ledgerSpans && ledgerSpans.length > 0) {
+        const docLength = options?.doc?.length;
+        const valid = ledgerSpans.every(
+          span => span.pos >= 0 && span.len > 0 && (docLength === undefined || span.pos + span.len <= docLength),
+        );
+        if (valid) {
+          return ledgerSpans
+            .map(span => ({ pos: span.pos, chunk_len: span.len }))
+            .sort((a, b) => a.pos - b.pos);
+        }
+      }
+    }
+  }
+
   return withLazyContentVectorMigration(db, () => {
     type SpanRow = {
       seq: number;
@@ -2124,6 +2180,18 @@ function isHashSharedWithOtherCollection(db: Database, hash: string, collection:
 }
 
 function hasEmbeddingVectorsFor(db: Database, hash: string, model: string, fingerprint: string): boolean {
+  const space = findEmbedSpace(db, model, computeEmbeddingSpaceFingerprint(model));
+  if (space) {
+    const ledgerRow = db.prepare(`
+      SELECT 1 FROM doc_manifests
+      WHERE doc_hash = ? AND space_id = ? AND chunker_fp = ? AND state = 'complete' AND last_error IS NULL
+      LIMIT 1
+    `).get(hash, space.id, fingerprint);
+    return ledgerRow != null;
+  }
+  if (hasLegacyMigrationRan(db)) {
+    return false;
+  }
   return withLazyContentVectorMigration(db, () => db.prepare(`
     SELECT 1 FROM content_vectors
     WHERE hash = ? AND model = ? AND embed_fingerprint = ?
@@ -2153,21 +2221,71 @@ function getForcedEmbeddingDocs(
   chunkStrategy: ChunkStrategy = getEmbeddingChunkStrategy(db),
 ): PendingEmbeddingDoc[] {
   const fingerprint = getEmbeddingFingerprint(model, chunkStrategy);
-  return withLazyContentVectorMigration(db, () => {
-    if (!collection) {
-      return db.prepare(`
-        SELECT d.hash, MIN(d.path) as path, length(CAST(c.doc AS BLOB)) as bytes
-        FROM documents d
-        JOIN content c ON d.hash = c.hash
-        WHERE d.active = 1
-        GROUP BY d.hash
-        ORDER BY MIN(d.path)
-      `).all() as PendingEmbeddingDoc[];
-    }
+  const bytesExpr = contentByteLengthExpr(db, "c");
+  if (!collection) {
+    return db.prepare(`
+      SELECT d.hash, MIN(d.path) as path, ${bytesExpr} as bytes
+      FROM documents d
+      JOIN content c ON d.hash = c.hash
+      WHERE d.active = 1
+      GROUP BY d.hash
+      ORDER BY MIN(d.path)
+    `).all() as PendingEmbeddingDoc[];
+  }
+  const space = findEmbedSpace(db, model, computeEmbeddingSpaceFingerprint(model));
+  if (space) {
     // Mirror clearAllEmbeddings(db, collection): exclusive hashes are always
     // re-embedded on force; shared hashes are only included if pending.
     return db.prepare(`
-      SELECT d.hash, MIN(d.path) as path, length(CAST(c.doc AS BLOB)) as bytes
+      SELECT d.hash, MIN(d.path) as path, ${bytesExpr} as bytes
+      FROM documents d
+      JOIN content c ON d.hash = c.hash
+      LEFT JOIN doc_manifests m
+        ON m.doc_hash = d.hash
+        AND m.space_id = ?
+        AND m.chunker_fp = ?
+        AND m.state IN ('complete', 'empty')
+        AND m.last_error IS NULL
+      WHERE d.active = 1
+        AND d.collection = ?
+        AND (
+          NOT EXISTS (
+            SELECT 1 FROM documents d2
+            WHERE d2.hash = d.hash AND d2.active = 1 AND d2.collection != d.collection
+          )
+          OR m.id IS NULL
+        )
+      GROUP BY d.hash
+      ORDER BY MIN(d.path)
+    `).all(space.id, fingerprint, collection) as PendingEmbeddingDoc[];
+  }
+  if (hasLegacyMigrationRan(db)) {
+    return withLazyContentVectorMigration(db, () => {
+      db.prepare(`SELECT 1 FROM content_vectors WHERE embed_fingerprint = '' LIMIT 0`).get();
+      return db.prepare(`
+        SELECT d.hash, MIN(d.path) as path, ${bytesExpr} as bytes
+        FROM documents d
+        JOIN content c ON d.hash = c.hash
+        LEFT JOIN content_embedding_empty e ON e.hash = d.hash AND e.model = ? AND e.embed_fingerprint = ?
+        WHERE d.active = 1
+          AND d.collection = ?
+          AND (
+            NOT EXISTS (
+              SELECT 1 FROM documents d2
+              WHERE d2.hash = d.hash AND d2.active = 1 AND d2.collection != d.collection
+            )
+            OR e.hash IS NULL
+          )
+        GROUP BY d.hash
+        ORDER BY MIN(d.path)
+      `).all(model, fingerprint, collection) as PendingEmbeddingDoc[];
+    });
+  }
+  return withLazyContentVectorMigration(db, () => {
+    // Mirror clearAllEmbeddings(db, collection): exclusive hashes are always
+    // re-embedded on force; shared hashes are only included if pending.
+    return db.prepare(`
+      SELECT d.hash, MIN(d.path) as path, ${bytesExpr} as bytes
       FROM documents d
       JOIN content c ON d.hash = c.hash
       LEFT JOIN (
@@ -2193,17 +2311,28 @@ function getForcedEmbeddingDocs(
 }
 
 function hasVectorsOutsideScopedClear(db: Database, collection: string): boolean {
+  const exclusiveSubquery = `
+    SELECT DISTINCT d.hash
+    FROM documents d
+    WHERE d.collection = ? AND d.active = 1
+      AND NOT EXISTS (
+        SELECT 1 FROM documents d2
+        WHERE d2.hash = d.hash AND d2.active = 1 AND d2.collection != d.collection
+      )
+  `;
+  if (hasLedgerTables(db)) {
+    const outsideLedger = db.prepare(`
+      SELECT 1 FROM doc_manifests m
+      WHERE m.state = 'complete'
+        AND m.doc_hash NOT IN (${exclusiveSubquery})
+      LIMIT 1
+    `).get(collection);
+    if (outsideLedger != null) return true;
+    if (hasLegacyMigrationRan(db)) return false;
+  }
   return withLazyContentVectorMigration(db, () => db.prepare(`
     SELECT 1 FROM content_vectors cv
-    WHERE cv.hash NOT IN (
-      SELECT DISTINCT d.hash
-      FROM documents d
-      WHERE d.collection = ? AND d.active = 1
-        AND NOT EXISTS (
-          SELECT 1 FROM documents d2
-          WHERE d2.hash = d.hash AND d2.active = 1 AND d2.collection != d.collection
-        )
-    )
+    WHERE cv.hash NOT IN (${exclusiveSubquery})
     LIMIT 1
   `).get(collection) != null);
 }
@@ -2216,9 +2345,47 @@ function getPendingEmbeddingDocs(
 ): PendingEmbeddingDoc[] {
   const collectionFilter = collection ? `AND d.collection = ?` : ``;
   const fingerprint = getEmbeddingFingerprint(model, chunkStrategy);
+  const bytesExpr = contentByteLengthExpr(db, "c");
+  const space = findEmbedSpace(db, model, computeEmbeddingSpaceFingerprint(model));
+  if (space) {
+    const stmt = db.prepare(`
+      SELECT d.hash, MIN(d.path) as path, ${bytesExpr} as bytes
+      FROM documents d
+      JOIN content c ON d.hash = c.hash
+      LEFT JOIN doc_manifests m
+        ON m.doc_hash = d.hash
+        AND m.space_id = ?
+        AND m.chunker_fp = ?
+        AND m.state IN ('complete', 'empty')
+        AND m.last_error IS NULL
+      WHERE d.active = 1
+        AND m.id IS NULL
+        ${collectionFilter}
+      GROUP BY d.hash
+      ORDER BY MIN(d.path)
+    `);
+    return (collection ? stmt.all(space.id, fingerprint, collection) : stmt.all(space.id, fingerprint)) as PendingEmbeddingDoc[];
+  }
+  if (hasLegacyMigrationRan(db)) {
+    return withLazyContentVectorMigration(db, () => {
+      db.prepare(`SELECT 1 FROM content_vectors WHERE embed_fingerprint = '' LIMIT 0`).get();
+      const stmt = db.prepare(`
+        SELECT d.hash, MIN(d.path) as path, ${bytesExpr} as bytes
+        FROM documents d
+        JOIN content c ON d.hash = c.hash
+        LEFT JOIN content_embedding_empty e ON e.hash = d.hash AND e.model = ? AND e.embed_fingerprint = ?
+        WHERE d.active = 1
+          AND e.hash IS NULL
+          ${collectionFilter}
+        GROUP BY d.hash
+        ORDER BY MIN(d.path)
+      `);
+      return (collection ? stmt.all(model, fingerprint, collection) : stmt.all(model, fingerprint)) as PendingEmbeddingDoc[];
+    });
+  }
   return withLazyContentVectorMigration(db, () => {
     const stmt = db.prepare(`
-      SELECT d.hash, MIN(d.path) as path, length(CAST(c.doc AS BLOB)) as bytes
+      SELECT d.hash, MIN(d.path) as path, ${bytesExpr} as bytes
       FROM documents d
       JOIN content c ON d.hash = c.hash
       LEFT JOIN (
@@ -2289,14 +2456,6 @@ export async function generateEmbeddings(
       getEmbeddingDocsForBatch: (batch) => getEmbeddingDocsForBatch(db, batch),
       extractTitle,
       chunkDocumentByTokens,
-      removeStaleEmbeddingChunks: (hash, model, fingerprint, protection) =>
-        removeStaleEmbeddingChunks(db, hash, model, fingerprint, protection),
-      insertEmbeddings: (rows, model, embeddedAt, fingerprint, requireActiveDocument) =>
-        insertEmbeddings(db, rows, model, embeddedAt, fingerprint, requireActiveDocument),
-      insertEmbedding: (hash, seq, pos, embedding, model, embeddedAt, totalChunks, fingerprint, chunkLen, requireActiveDocument) =>
-        insertEmbedding(db, hash, seq, pos, embedding, model, embeddedAt, totalChunks, fingerprint, chunkLen, requireActiveDocument),
-      removeIncompleteEmbeddings: (expectedChunksByHash, model) =>
-        removeIncompleteEmbeddings(db, expectedChunksByHash, model),
     },
     options,
   );
@@ -2312,7 +2471,12 @@ export async function generateEmbeddings(
 export function createStore(dbPath?: string): Store {
   const resolvedPath = dbPath || getDefaultDbPath();
   const db = openDatabase(resolvedPath);
-  initializeDatabase(db);
+  try {
+    initializeDatabase(db, resolvedPath);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
 
   const store: Store = {
     db,
@@ -2611,6 +2775,39 @@ export function getHashesNeedingEmbedding(
 ): number {
   const collectionFilter = collection ? `AND d.collection = ?` : ``;
   const fingerprint = getEmbeddingFingerprint(model, chunkStrategy);
+  const space = findEmbedSpace(db, model, computeEmbeddingSpaceFingerprint(model));
+  if (space) {
+    const stmt = db.prepare(`
+      SELECT COUNT(DISTINCT d.hash) as count
+      FROM documents d
+      LEFT JOIN doc_manifests m
+        ON m.doc_hash = d.hash
+        AND m.space_id = ?
+        AND m.chunker_fp = ?
+        AND m.state IN ('complete', 'empty')
+        AND m.last_error IS NULL
+      WHERE d.active = 1
+        AND m.id IS NULL
+        ${collectionFilter}
+    `);
+    const result = (collection ? stmt.get(space.id, fingerprint, collection) : stmt.get(space.id, fingerprint)) as { count: number };
+    return result.count;
+  }
+  if (hasLegacyMigrationRan(db)) {
+    return withLazyContentVectorMigration(db, () => {
+      db.prepare(`SELECT 1 FROM content_vectors WHERE embed_fingerprint = '' LIMIT 0`).get();
+      const stmt = db.prepare(`
+        SELECT COUNT(DISTINCT d.hash) as count
+        FROM documents d
+        LEFT JOIN content_embedding_empty e ON e.hash = d.hash AND e.model = ? AND e.embed_fingerprint = ?
+        WHERE d.active = 1
+          AND e.hash IS NULL
+          ${collectionFilter}
+      `);
+      const result = (collection ? stmt.get(model, fingerprint, collection) : stmt.get(model, fingerprint)) as { count: number };
+      return result.count;
+    });
+  }
   return withLazyContentVectorMigration(db, () => {
     const stmt = db.prepare(`
       SELECT COUNT(DISTINCT d.hash) as count
@@ -2715,13 +2912,35 @@ export function deleteInactiveDocuments(db: Database): number {
  * remain referenced until deleteInactiveDocuments() hard-deletes them.
  * Returns the number of orphaned content hashes deleted.
  */
-function cleanupOrphanedContentInternal(db: Database, deferEmbeddingInputGc: boolean): number {
+function hasAnyLedgerData(db: Database): boolean {
+  if (!hasLedgerTables(db)) return false;
+  return db.prepare(`SELECT 1 FROM doc_manifests LIMIT 1`).get() != null
+    || db.prepare(`SELECT 1 FROM chunk_vectors LIMIT 1`).get() != null;
+}
+
+function cleanupOrphanedContentInternal(
+  db: Database,
+  deferEmbeddingInputGc: boolean,
+  skipBackupPurge = false,
+): number {
   const result = db.prepare(`
     DELETE FROM content
     WHERE hash NOT IN (SELECT DISTINCT hash FROM documents)
   `).run();
+  let purgedAnything = result.changes > 0;
   if (!deferEmbeddingInputGc) {
-    cleanupInactiveEmbeddingInputs(db);
+    if (cleanupInactiveEmbeddingInputs(db) > 0) {
+      purgedAnything = true;
+    }
+    if (isSqliteVecAvailable() && hasAnyLedgerData(db)) {
+      const ledgerGc = gcEmbeddingLedger(db);
+      if (ledgerGc.manifestsRemoved > 0 || ledgerGc.vectorsRemoved > 0) {
+        purgedAnything = true;
+      }
+    }
+    if (!skipBackupPurge && purgedAnything) {
+      removePreMigrationBackup(dbPathByConnection.get(db));
+    }
   }
   return result.changes;
 }
@@ -2751,32 +2970,60 @@ const ORPHANED_VECTOR_COUNT_SQL = `
 
 /**
  * Count embedding chunks whose hash is not referenced by any active document.
- * Reads `content_vectors` only, so this works even when sqlite-vec is unavailable (#768).
+ * Reads `content_vectors` and v2 ledger metadata (`doc_manifests`/`manifest_chunks`)
+ * only (never `vec0`), so this works even when sqlite-vec is unavailable (#768).
  */
 export function countOrphanedVectors(db: Database): number {
+  let legacyCount = 0;
   try {
-    return withLazyContentVectorMigration(db, () => {
+    legacyCount = withLazyContentVectorMigration(db, () => {
       const row = db.prepare(ORPHANED_VECTOR_COUNT_SQL).get() as { c: number };
       return row.c;
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (/no such table/i.test(message)) return 0;
-    throw error;
+    if (!/no such table/i.test(message)) throw error;
   }
+
+  let ledgerCount = 0;
+  try {
+    if (hasLedgerTables(db)) {
+      const row = db.prepare(`
+        SELECT COUNT(*) AS c
+        FROM manifest_chunks mc
+        JOIN doc_manifests m ON m.id = mc.manifest_id
+        WHERE NOT EXISTS (
+          SELECT 1 FROM documents d WHERE d.hash = m.doc_hash AND d.active = 1
+        )
+      `).get() as { c: number };
+      ledgerCount = row.c;
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/no such table/i.test(message)) throw error;
+  }
+
+  return Math.max(legacyCount, ledgerCount);
 }
 
 /**
  * Remove orphaned vector embeddings that are not referenced by any active document.
  * Returns the number of orphaned embedding chunks deleted.
  */
-function cleanupOrphanedVectorsInternal(db: Database, deferEmbeddingInputGc: boolean): number {
+function cleanupOrphanedVectorsInternal(
+  db: Database,
+  deferEmbeddingInputGc: boolean,
+  skipBackupPurge = false,
+): number {
   // sqlite-vec may not be loaded (e.g. Bun's bun:sqlite lacks loadExtension).
   // The vectors_vec virtual table can appear in sqlite_master from a prior
   // session, but querying it without the vec0 module loaded will crash (#380).
   if (!isSqliteVecAvailable()) {
     if (!deferEmbeddingInputGc) {
-      cleanupInactiveEmbeddingInputs(db);
+      const removedInputs = cleanupInactiveEmbeddingInputs(db);
+      if (!skipBackupPurge && removedInputs > 0) {
+        removePreMigrationBackup(dbPathByConnection.get(db));
+      }
     }
     return 0;
   }
@@ -2785,13 +3032,31 @@ function cleanupOrphanedVectorsInternal(db: Database, deferEmbeddingInputGc: boo
   // (for example when reopening a DB without vec0 loaded). In that case,
   // touching the virtual table throws "no such module: vec0" and cleanup
   // should degrade gracefully like the rest of the vector features.
+  let hasLegacyVecTable = false;
   try {
     db.prepare(`SELECT 1 FROM vectors_vec LIMIT 0`).get();
-  } catch {
-    if (!deferEmbeddingInputGc) {
-      cleanupInactiveEmbeddingInputs(db);
+    hasLegacyVecTable = true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/no such module/i.test(message)) {
+      return 0;
     }
-    return 0;
+    if (!/no such table/i.test(message)) {
+      throw error;
+    }
+    hasLegacyVecTable = false;
+  }
+
+  if (!hasLegacyVecTable) {
+    const ledgerGc = hasAnyLedgerData(db) ? gcEmbeddingLedger(db) : { manifestsRemoved: 0, vectorsRemoved: 0 };
+    let removedInputs = 0;
+    if (!deferEmbeddingInputGc) {
+      removedInputs = cleanupInactiveEmbeddingInputs(db);
+      if (!skipBackupPurge && (ledgerGc.manifestsRemoved > 0 || ledgerGc.vectorsRemoved > 0 || removedInputs > 0)) {
+        removePreMigrationBackup(dbPathByConnection.get(db));
+      }
+    }
+    return ledgerGc.vectorsRemoved;
   }
 
   return withLazyContentVectorMigration(db, () => {
@@ -2832,14 +3097,24 @@ function cleanupOrphanedVectorsInternal(db: Database, deferEmbeddingInputGc: boo
         `);
       }
 
+      const ledgerGc = hasLedgerTables(db) ? gcEmbeddingLedger(db) : { manifestsRemoved: 0, vectorsRemoved: 0 };
+
+      let removedInputs = 0;
       if (!deferEmbeddingInputGc) {
-        cleanupInactiveEmbeddingInputs(db);
+        removedInputs = cleanupInactiveEmbeddingInputs(db);
       }
 
-      return orphaned;
+      return {
+        removed: orphaned > 0 ? orphaned : ledgerGc.vectorsRemoved,
+        purgedAnything: orphaned > 0 || ledgerGc.manifestsRemoved > 0 || ledgerGc.vectorsRemoved > 0 || removedInputs > 0,
+      };
     });
 
-    return cleanup.immediate();
+    const outcome = cleanup.immediate();
+    if (!deferEmbeddingInputGc && !skipBackupPurge && outcome.purgedAnything) {
+      removePreMigrationBackup(dbPathByConnection.get(db));
+    }
+    return outcome.removed;
   });
 }
 
@@ -3040,7 +3315,7 @@ export async function syncProjectedCollection(
   signal?.throwIfAborted();
   const willEmbed = Boolean(options?.embed);
   const runCleanupAfter = options?.cleanup ?? true;
-  const result = db.transaction(() => {
+  const { cleaned: purgedInSync, ...result } = db.transaction(() => {
     requireProjectedCollection(db, collection);
     if (options?.embed && options.chunkStrategy && options.chunkStrategy !== getEmbeddingChunkStrategy(db)) {
       // Hash-addressed vectors share a single strategy. Allow the initial choice,
@@ -3076,7 +3351,7 @@ export async function syncProjectedCollection(
       // Edited documents already transferred input-cache ownership from oldHash -> newHash
       // in writeProjectedDocument (Fable #1), so cleanup preserves active edited prefixes
       // while immediately purging 100% of retracted documents' cached vectors.
-      const vectors = cleanupOrphanedVectorsInternal(db, false);
+      const vectors = cleanupOrphanedVectorsInternal(db, false, true);
       if (!vectors && countOrphanedVectors(db) > 0) {
         throw new Error("Cannot clean projected embeddings without sqlite-vec");
       }
@@ -3086,12 +3361,16 @@ export async function syncProjectedCollection(
         WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = content_embedding_empty.hash AND d.active = 1)
       `).run().changes;
       cleaned += db.prepare("DELETE FROM documents WHERE collection = ? AND active = 0").run(collection).changes;
-      cleaned += cleanupOrphanedContentInternal(db, false);
+      cleaned += cleanupOrphanedContentInternal(db, false, true);
     }
     const generation = upserted || retracted || cleaned
       ? bumpCollectionGeneration(db, collection, now) : getCollectionGeneration(db, collection);
-    return { upserted, unchanged: seen.size - upserted, retracted, generation };
+    return { upserted, unchanged: seen.size - upserted, retracted, generation, cleaned };
   }).immediate();
+
+  if (purgedInSync > 0) {
+    removePreMigrationBackup(dbPathByConnection.get(db));
+  }
 
   // The corpus and its acknowledgement commit before running model inference.
   let embeddings: EmbedResult | undefined;
@@ -4000,15 +4279,20 @@ export function listCollections(db: Database): { name: string; pwd: string; glob
  * Uses collections.ts to remove from YAML config and cleans up database.
  */
 export function removeCollection(db: Database, collectionName: string): { deletedDocs: number; cleanedHashes: number; removed: boolean } {
-  return db.transaction(() => {
+  const result = db.transaction(() => {
     const docResult = db.prepare(`DELETE FROM documents WHERE collection = ?`).run(collectionName);
-    const cleanedHashes = cleanupOrphanedContent(db);
+    const cleanedHashes = cleanupOrphanedContentInternal(db, false, true);
+    cleanupOrphanedVectorsInternal(db, false, true);
     const removed = deleteStoreCollection(db, collectionName);
     if (docResult.changes > 0) {
       bumpCollectionGeneration(db, collectionName, new Date().toISOString());
     }
     return { deletedDocs: docResult.changes, cleanedHashes, removed };
   }).immediate();
+  if (result.deletedDocs > 0 || result.cleanedHashes > 0) {
+    removePreMigrationBackup(dbPathByConnection.get(db));
+  }
+  return result;
 }
 
 /**
@@ -4671,9 +4955,188 @@ export function openReadOnlyVectorScanner(dbPath: string): ReadOnlyVectorScanner
   };
 }
 
+/**
+ * Check whether legacy `vectors_vec` fallback scanning is permitted on this DB.
+ *
+ * - On v1 DBs (or DBs without ledger tables), fallback is allowed whenever `vectors_vec` exists.
+ * - On v2 DBs (`user_version >= 2` with ledger tables), never fall back to raw `vectors_vec`
+ *   once `doc_manifests` has any rows OR if `content_vectors` contains incomplete/partial chunk
+ *   groups (e.g. a 1-of-2 partial doc rejected by v1 -> v2 migration, Astra #5). Complete
+ *   raw-seeded v2 fixtures with empty `doc_manifests` continue to work cleanly.
+ */
+function hasLegacyMigrationRan(db: Database): boolean {
+  if (getLedgerSchemaVersion(db) < LEDGER_SCHEMA_VERSION || !hasLedgerTables(db)) {
+    return false;
+  }
+  try {
+    const migrated = db.prepare(
+      `SELECT value FROM store_config WHERE key = 'ledger_legacy_migration_ran'`,
+    ).get() as { value: string } | undefined;
+    return migrated?.value === "1";
+  } catch {
+    return false;
+  }
+}
+
+function canUseLegacyVectorFallback(db: Database): boolean {
+  const hasLegacyVecTable = db.prepare(
+    `SELECT 1 FROM sqlite_master WHERE type='table' AND name='vectors_vec'`,
+  ).get() != null;
+  if (!hasLegacyVecTable) return false;
+  if (getLedgerSchemaVersion(db) < LEDGER_SCHEMA_VERSION || !hasLedgerTables(db)) {
+    return true;
+  }
+  if (db.prepare(`SELECT 1 FROM doc_manifests LIMIT 1`).get() != null) {
+    return false;
+  }
+  if (hasLegacyMigrationRan(db)) {
+    return false;
+  }
+  try {
+    const incomplete = db.prepare(`
+      SELECT 1
+      FROM content_vectors
+      GROUP BY hash, model, embed_fingerprint
+      HAVING COUNT(*) < MAX(total_chunks)
+         OR (MAX(total_chunks) > 1 AND (MIN(seq) != 0 OR MAX(seq) != COUNT(*) - 1))
+      LIMIT 1
+    `).get();
+    if (incomplete != null) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Check whether the database has any searchable vector index (either at least one
+ * serving complete v2 ledger manifest or a valid legacy `vectors_vec` table).
+ */
+export function hasVectorIndex(db: Database): boolean {
+  if (hasLedgerTables(db)) {
+    const hasServing = db.prepare(`
+      SELECT 1 FROM doc_manifests
+      WHERE serving = 1 AND state = 'complete'
+      LIMIT 1
+    `).get();
+    if (hasServing != null) return true;
+  }
+  return canUseLegacyVectorFallback(db);
+}
+
+function findActiveLedgerSpaceForScan(
+  db: Database,
+  model: string,
+  dimensions?: number,
+): EmbedSpaceRow | null {
+  if (!hasLedgerTables(db)) return null;
+  const spaceFp = computeEmbeddingSpaceFingerprint(model);
+  const space = dimensions !== undefined
+    ? findEmbedSpace(db, model, spaceFp, dimensions)
+    : findEmbedSpace(db, model, spaceFp);
+  if (!space) return null;
+  const vecTable = spaceVecTableName(space.id);
+  const vecTableExists = db.prepare(
+    `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`,
+  ).get(vecTable);
+  if (!vecTableExists) return null;
+  const hasServing = db.prepare(`
+    SELECT 1 FROM doc_manifests
+    WHERE space_id = ? AND serving = 1 AND state = 'complete'
+    LIMIT 1
+  `).get(space.id);
+  return hasServing ? space : null;
+}
+
+function knnLedgerVecScanScoped(
+  db: Database,
+  spaceId: number,
+  queryVec: Float32Array,
+  k: number,
+  collectionJson: string | undefined,
+  scope: CompiledAllowedPathScope | undefined,
+): LedgerVectorMatch[] {
+  const vecTable = spaceVecTableName(spaceId);
+  const vecK = Math.max(1, Math.min(SQLITE_VEC_MAX_K, k));
+  const rows = db.prepare(`
+    SELECT rowid AS vectorId, distance
+    FROM ${vecTable}
+    WHERE embedding MATCH ?
+      AND k = ?
+      AND rowid IN (
+        SELECT mc.vector_id
+        FROM doc_manifests m
+        JOIN manifest_chunks mc ON mc.manifest_id = m.id
+        WHERE m.space_id = ?
+          AND m.serving = 1
+          AND m.state = 'complete'
+          AND EXISTS (
+            SELECT 1 FROM documents d
+            WHERE d.hash = m.doc_hash
+              AND d.active = 1
+              ${collectionJson ? COLLECTION_FILTER : ""}
+              ${scope?.filterSql ?? ""}
+          )
+      )
+  `).all<{ vectorId: number | bigint; distance: number }>(
+    queryVec,
+    vecK,
+    spaceId,
+    ...(collectionJson ? [collectionJson] : []),
+    ...(scope ? [scope.id] : []),
+  );
+  return rows.map(row => ({
+    vectorId: Number(row.vectorId),
+    distance: Number(row.distance),
+  }));
+}
+
+function exactLedgerCosineFallbackScan(
+  db: Database,
+  spaceId: number,
+  queryVec: Float32Array,
+  collectionJson: string | undefined,
+  scope: CompiledAllowedPathScope | undefined,
+  limit: number,
+): LedgerVectorMatch[] {
+  const rows = db.prepare(`
+    SELECT
+      mc.vector_id AS vectorId,
+      MIN(vec_distance_cosine(cv.embedding, ?)) AS distance
+    FROM doc_manifests m
+    JOIN manifest_chunks mc ON mc.manifest_id = m.id
+    JOIN chunk_vectors cv ON cv.id = mc.vector_id
+    WHERE m.space_id = ?
+      AND m.serving = 1
+      AND m.state = 'complete'
+      AND EXISTS (
+        SELECT 1 FROM documents d
+        WHERE d.hash = m.doc_hash
+          AND d.active = 1
+          ${collectionJson ? COLLECTION_FILTER : ""}
+          ${scope?.filterSql ?? ""}
+      )
+    GROUP BY m.doc_hash
+    ORDER BY distance ASC, m.doc_hash ASC
+    LIMIT ?
+  `).all<{ vectorId: number | bigint; distance: number }>(
+    queryVec,
+    spaceId,
+    ...(collectionJson ? [collectionJson] : []),
+    ...(scope ? [scope.id] : []),
+    limit,
+  );
+  return rows.map(row => ({
+    vectorId: Number(row.vectorId),
+    distance: Number(row.distance),
+  }));
+}
+
 function vectorScanScope(db: Database, limit: number, collectionName: CollectionScope, trace?: VectorSearchTrace) {
   const indexCheckStart = performance.now();
-  const tableExists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
+  const tableExists = hasVectorIndex(db);
   trace?.({ stage: "index_check", durationMs: performance.now() - indexCheckStart });
   if (!tableExists) return;
 
@@ -4750,9 +5213,288 @@ type HydratedVectorDocRow = {
   modified_at: string;
 };
 
+type HydratedLedgerVectorDocRow = {
+  vector_id: number;
+  hash: string;
+  seq: number;
+  pos: number;
+  chunk_len: number;
+  embed_fingerprint: string;
+  collection: string;
+  path: string;
+  filepath: string;
+  display_path: string;
+  title: string;
+  modified_at: string;
+};
+
+function scanLedgerVectorMatches(
+  db: Database,
+  space: EmbedSpaceRow,
+  embedding: readonly number[],
+  { names, requestedLimit }: { names?: string[]; requestedLimit: number },
+  trace?: VectorSearchTrace,
+  allowedPaths?: AllowedPathScopeInput,
+): SearchResult[] {
+  const collectionJson = names ? JSON.stringify(names) : undefined;
+  const queryVec = new Float32Array(embedding);
+
+  let acquiredScope = allowedPaths instanceof CompiledAllowedPathScope
+    ? acquireAllowedPathScope(db, allowedPaths, names)
+    : undefined;
+  const rawAllowedIndex = allowedPaths !== undefined && !(allowedPaths instanceof CompiledAllowedPathScope)
+    ? buildRawAllowedPathIndex(db, allowedPaths, names)
+    : undefined;
+
+  const ensureCompiledScope = (): CompiledAllowedPathScope | undefined => {
+    if (acquiredScope) return acquiredScope.scope;
+    if (!rawAllowedIndex) return undefined;
+    acquiredScope = acquireAllowedPathScope(db, allowedPaths, names);
+    return acquiredScope.scope;
+  };
+
+  let candidateK = Math.min(SQLITE_VEC_MAX_K, Math.max(20, requestedLimit * 4));
+  let attempt = 1;
+
+  // Estimate effective scope density over the space's serving manifests (no chunker_fp
+  // filter: every serving=1 manifest in `space.id` is compatible -> zero dark window).
+  const vecCounts = db.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM chunk_vectors WHERE space_id = ?) AS total,
+      (SELECT COUNT(*)
+       FROM doc_manifests m
+       JOIN manifest_chunks mc ON mc.manifest_id = m.id
+       WHERE m.space_id = ? AND m.serving = 1 AND m.state = 'complete') AS current
+  `).get<{ total: number; current: number }>(space.id, space.id)!;
+  const freshRatio = vecCounts.total > 0 ? Math.min(1, vecCounts.current / vecCounts.total) : 0;
+  const scopeStats: AllowedPathScopeStats | undefined = acquiredScope?.scope ?? rawAllowedIndex?.stats;
+  const scopeDensity = estimateScopeDensity(db, {
+    totalActiveVectors: vecCounts.current,
+    collectionNames: names,
+    allowedPathScope: scopeStats,
+  });
+  let scopedKnn = !shouldUseUnfilteredKnn(freshRatio * scopeDensity);
+
+  const collectionPriority = new Map(names?.map((name, index) => [name, index]));
+  const pathOrder = (a: HydratedLedgerVectorDocRow, b: HydratedLedgerVectorDocRow): number => {
+    const priorityA = collectionPriority.get(a.collection) ?? Number.MAX_SAFE_INTEGER;
+    const priorityB = collectionPriority.get(b.collection) ?? Number.MAX_SAFE_INTEGER;
+    return priorityA - priorityB || a.filepath.localeCompare(b.filepath);
+  };
+
+  const hydrateMatches = (
+    matches: readonly LedgerVectorMatch[],
+    sqlScope: CompiledAllowedPathScope | undefined,
+  ): HydratedLedgerVectorDocRow[] => {
+    const vectorIds = JSON.stringify(matches.map(m => m.vectorId));
+    const rawRows = db.prepare(`
+      SELECT
+        mc.vector_id AS vector_id,
+        m.doc_hash AS hash,
+        mc.seq,
+        mc.pos,
+        mc.len AS chunk_len,
+        m.chunker_fp AS embed_fingerprint,
+        d.collection,
+        d.path,
+        'qmd://' || d.collection || '/' || d.path AS filepath,
+        d.collection || '/' || d.path AS display_path,
+        d.title,
+        d.modified_at
+      FROM json_each(?) AS k
+      CROSS JOIN manifest_chunks mc ON mc.vector_id = CAST(k.value AS INTEGER)
+      CROSS JOIN doc_manifests m ON m.id = mc.manifest_id
+      CROSS JOIN documents d ON d.hash = m.doc_hash
+      WHERE m.space_id = ?
+        AND m.serving = 1
+        AND m.state = 'complete'
+        AND d.active = 1
+        ${collectionJson ? COLLECTION_FILTER : ""}
+        ${sqlScope?.filterSql ?? ""}
+    `).all(
+      vectorIds,
+      space.id,
+      ...(collectionJson ? [collectionJson] : []),
+      ...(sqlScope ? [sqlScope.id] : []),
+    ) as HydratedLedgerVectorDocRow[];
+    if (sqlScope || !rawAllowedIndex) return rawRows;
+    return rawRows.filter(row => {
+      const allowedSet = rawAllowedIndex.sets.get(row.collection);
+      return allowedSet === undefined || allowedSet.has(row.path);
+    });
+  };
+
+  const buildByHash = (matches: readonly LedgerVectorMatch[], docRows: readonly HydratedLedgerVectorDocRow[]) => {
+    const distanceMap = new Map<number, number>();
+    for (const match of matches) {
+      const prev = distanceMap.get(match.vectorId);
+      if (prev === undefined || match.distance < prev) {
+        distanceMap.set(match.vectorId, match.distance);
+      }
+    }
+    const byHash = new Map<string, {
+      bestChunk: HydratedLedgerVectorDocRow;
+      bestDist: number;
+      paths: Map<string, HydratedLedgerVectorDocRow>;
+    }>();
+    for (const row of docRows) {
+      const distance = distanceMap.get(Number(row.vector_id));
+      if (distance === undefined) continue;
+      const existing = byHash.get(row.hash);
+      if (!existing) {
+        byHash.set(row.hash, {
+          bestChunk: row,
+          bestDist: distance,
+          paths: new Map([[row.filepath, row]]),
+        });
+        continue;
+      }
+      existing.paths.set(row.filepath, row);
+      if (
+        distance < existing.bestDist
+        || (distance === existing.bestDist && (pathOrder(row, existing.bestChunk) || row.seq - existing.bestChunk.seq) < 0)
+      ) {
+        existing.bestChunk = row;
+        existing.bestDist = distance;
+      }
+    }
+    return byHash;
+  };
+
+  const finalizeWinners = (
+    byHash: Map<string, { bestChunk: HydratedLedgerVectorDocRow; bestDist: number; paths: Map<string, HydratedLedgerVectorDocRow> }>,
+  ): SearchResult[] => {
+    const winners = Array.from(byHash.values())
+      .sort((a, b) => a.bestDist - b.bestDist || a.bestChunk.hash.localeCompare(b.bestChunk.hash))
+      .slice(0, requestedLimit);
+    if (winners.length === 0) return [];
+    const bodies = new Map(db.prepare(`SELECT hash, doc FROM content WHERE hash IN (SELECT value FROM json_each(?))`)
+      .all<{ hash: string; doc: string }>(JSON.stringify(winners.map(winner => winner.bestChunk.hash)))
+      .map(row => [row.hash, row.doc]));
+    return winners.flatMap(({ bestChunk, bestDist, paths }) => {
+      const body = bodies.get(bestChunk.hash);
+      if (body === undefined) return [];
+      const orderedPaths = Array.from(paths.values()).sort(pathOrder);
+      const primary = orderedPaths[0] ?? bestChunk;
+      const aliases = orderedPaths.slice(1).map(row => ({
+        filepath: row.filepath,
+        displayPath: row.display_path,
+        title: row.title,
+        collectionName: row.collection,
+      }));
+      return [{
+        filepath: primary.filepath,
+        displayPath: primary.display_path,
+        title: primary.title,
+        hash: bestChunk.hash,
+        docid: getDocid(bestChunk.hash),
+        collectionName: primary.collection,
+        modifiedAt: primary.modified_at,
+        bodyLength: body.length,
+        body,
+        context: getContextForFile(db, primary.filepath),
+        score: 1 - bestDist,
+        source: "vec" as const,
+        chunkPos: bestChunk.pos,
+        chunkLen: bestChunk.chunk_len,
+        ref: {
+          collection: primary.collection, path: primary.path, docHash: bestChunk.hash,
+          chunkPos: bestChunk.pos, chunkLen: bestChunk.chunk_len,
+          seq: bestChunk.seq, embedFingerprint: bestChunk.embed_fingerprint,
+        },
+        ...(aliases.length > 0 ? { aliases } : {}),
+      } satisfies SearchResult];
+    });
+  };
+
+  try {
+    while (true) {
+      const activeScope = scopedKnn ? ensureCompiledScope() : acquiredScope?.scope;
+      const vectorScanStart = performance.now();
+      const vecResults = scopedKnn
+        ? knnLedgerVecScanScoped(db, space.id, queryVec, candidateK, collectionJson, activeScope)
+        : scanLedgerSpaceVectors(db, { spaceId: space.id, queryEmbedding: queryVec, k: candidateK });
+      trace?.({
+        stage: "vector_scan_knn",
+        durationMs: performance.now() - vectorScanStart,
+        attempt,
+        candidateK,
+      });
+      if (vecResults.length === 0) return [];
+
+      const hydrationStart = performance.now();
+      const docRows = hydrateMatches(vecResults, activeScope);
+      trace?.({
+        stage: "hydration",
+        durationMs: performance.now() - hydrationStart,
+        attempt,
+        candidateK,
+      });
+
+      const resultMappingStart = performance.now();
+      const byHash = buildByHash(vecResults, docRows);
+
+      if (
+        candidateK === SQLITE_VEC_MAX_K
+        && scopedKnn
+        && vecResults.length >= candidateK
+        && byHash.size < requestedLimit
+      ) {
+        const fallbackScope = ensureCompiledScope();
+        const fallbackMatches = exactLedgerCosineFallbackScan(
+          db,
+          space.id,
+          queryVec,
+          collectionJson,
+          fallbackScope,
+          requestedLimit,
+        );
+        const fallbackRows = fallbackMatches.length > 0
+          ? hydrateMatches(fallbackMatches, fallbackScope)
+          : [];
+        const fallbackResults = finalizeWinners(buildByHash(fallbackMatches, fallbackRows));
+        trace?.({
+          stage: "result_mapping",
+          durationMs: performance.now() - resultMappingStart,
+          attempt,
+          candidateK,
+        });
+        return fallbackResults;
+      }
+
+      const done = byHash.size >= requestedLimit || vecResults.length < candidateK
+        || (candidateK === SQLITE_VEC_MAX_K && scopedKnn);
+      const results = done ? finalizeWinners(byHash) : undefined;
+      trace?.({
+        stage: "result_mapping",
+        durationMs: performance.now() - resultMappingStart,
+        attempt,
+        candidateK,
+      });
+      if (results) return results;
+
+      const hydratedVectors = new Set(docRows.map(row => Number(row.vector_id))).size;
+      if (!scopedKnn && (hydratedVectors * 4 < vecResults.length || candidateK === SQLITE_VEC_MAX_K)) {
+        scopedKnn = true;
+      } else {
+        candidateK = Math.min(SQLITE_VEC_MAX_K, candidateK * 2);
+      }
+      attempt++;
+    }
+  } finally {
+    acquiredScope?.release();
+  }
+}
+
 function scanVectorMatches(db: Database, embedding: readonly number[], model: string,
   { names, requestedLimit }: { names?: string[]; requestedLimit: number },
   trace?: VectorSearchTrace, allowedPaths?: AllowedPathScopeInput): SearchResult[] {
+  const ledgerSpace = findActiveLedgerSpaceForScan(db, model, embedding.length);
+  if (ledgerSpace) {
+    return scanLedgerVectorMatches(db, ledgerSpace, embedding, { names, requestedLimit }, trace, allowedPaths);
+  }
+  if (!canUseLegacyVectorFallback(db)) return [];
+
   const collectionJson = names ? JSON.stringify(names) : undefined;
   const fingerprint = getEmbeddingFingerprint(model, getEmbeddingChunkStrategy(db));
 
@@ -5037,18 +5779,24 @@ export async function embedQueryForStore(
     };
   }
 
-  const hasVecTable = Boolean(
-    store.db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get(),
+  const hasLedgerServing = hasLedgerTables(store.db) && Boolean(
+    store.db.prepare(`
+      SELECT 1 FROM doc_manifests
+      WHERE serving = 1 AND state = 'complete'
+      LIMIT 1
+    `).get(),
   );
-  if (!hasVecTable) {
-    return { kind: "index_empty" };
-  }
-  const hasAnyVectors = withLazyContentVectorMigration(
-    store.db,
-    () => Boolean(store.db.prepare(`SELECT 1 FROM content_vectors LIMIT 1`).get()),
-  );
-  if (!hasAnyVectors) {
-    return { kind: "index_empty" };
+  if (!hasLedgerServing) {
+    if (!canUseLegacyVectorFallback(store.db)) {
+      return { kind: "index_empty" };
+    }
+    const hasAnyVectors = withLazyContentVectorMigration(
+      store.db,
+      () => Boolean(store.db.prepare(`SELECT 1 FROM content_vectors LIMIT 1`).get()),
+    );
+    if (!hasAnyVectors) {
+      return { kind: "index_empty" };
+    }
   }
 
   const llm = getLlm(store);
@@ -5104,6 +5852,37 @@ async function getEmbedding(text: string, model: string, isQuery: boolean, sessi
  */
 function getHashesForEmbedding(db: Database, model: string = DEFAULT_EMBED_MODEL): { hash: string; body: string; path: string }[] {
   const fingerprint = getEmbeddingFingerprint(model, getEmbeddingChunkStrategy(db));
+  const space = findEmbedSpace(db, model, computeEmbeddingSpaceFingerprint(model));
+  if (space) {
+    return db.prepare(`
+      SELECT d.hash, c.doc as body, MIN(d.path) as path
+      FROM documents d
+      JOIN content c ON d.hash = c.hash
+      LEFT JOIN doc_manifests m
+        ON m.doc_hash = d.hash
+        AND m.space_id = ?
+        AND m.chunker_fp = ?
+        AND m.state IN ('complete', 'empty')
+        AND m.last_error IS NULL
+      WHERE d.active = 1
+        AND m.id IS NULL
+      GROUP BY d.hash
+    `).all(space.id, fingerprint) as { hash: string; body: string; path: string }[];
+  }
+  if (hasLegacyMigrationRan(db)) {
+    return withLazyContentVectorMigration(db, () => {
+      db.prepare(`SELECT 1 FROM content_vectors WHERE embed_fingerprint = '' LIMIT 0`).get();
+      return db.prepare(`
+        SELECT d.hash, c.doc as body, MIN(d.path) as path
+        FROM documents d
+        JOIN content c ON d.hash = c.hash
+        LEFT JOIN content_embedding_empty e ON e.hash = d.hash AND e.model = ? AND e.embed_fingerprint = ?
+        WHERE d.active = 1
+          AND e.hash IS NULL
+        GROUP BY d.hash
+      `).all(model, fingerprint) as { hash: string; body: string; path: string }[];
+    });
+  }
   return withLazyContentVectorMigration(db, () => db.prepare(`
     SELECT d.hash, c.doc as body, MIN(d.path) as path
     FROM documents d
@@ -5146,7 +5925,18 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
       db.exec(`DELETE FROM content_embedding_empty`);
       db.exec(`DROP TABLE IF EXISTS vectors_vec`);
       clearAllEmbeddingInputs(db);
+      if (hasLedgerTables(db)) {
+        const spaces = db.prepare(`SELECT id FROM embed_spaces`).all<{ id: number }>();
+        db.exec(`DELETE FROM manifest_chunks`);
+        db.exec(`DELETE FROM doc_manifests`);
+        db.exec(`DELETE FROM chunk_vectors`);
+        for (const space of spaces) {
+          db.exec(`DROP TABLE IF EXISTS ${spaceVecTableName(Number(space.id))}`);
+        }
+        db.exec(`DELETE FROM embed_spaces`);
+      }
     }).immediate();
+    removePreMigrationBackup(dbPathByConnection.get(db));
     return;
   }
 
@@ -5203,6 +5993,19 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
     `).run(collection);
     db.prepare(`DELETE FROM content_embedding_empty WHERE hash IN (${exclusiveHashesQuery})`).run(collection);
 
+    if (hasLedgerTables(db)) {
+      gcEmbeddingLedger(db, { collection });
+      const remainingManifests = (db.prepare(`SELECT COUNT(*) AS n FROM doc_manifests`).get() as { n: number }).n;
+      const remainingVectors = (db.prepare(`SELECT COUNT(*) AS n FROM chunk_vectors`).get() as { n: number }).n;
+      if (remainingManifests === 0 && remainingVectors === 0) {
+        const spaces = db.prepare(`SELECT id FROM embed_spaces`).all<{ id: number }>();
+        for (const space of spaces) {
+          db.exec(`DROP TABLE IF EXISTS ${spaceVecTableName(Number(space.id))}`);
+        }
+        db.exec(`DELETE FROM embed_spaces`);
+      }
+    }
+
     if (cacheReleaseHashes.length > 0) {
       releaseDocumentEmbeddingInputs(db, cacheReleaseHashes);
     }
@@ -5215,6 +6018,7 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
       db.exec(`DROP TABLE IF EXISTS vectors_vec`);
     }
   }).immediate());
+  removePreMigrationBackup(dbPathByConnection.get(db));
 }
 
 type EmbeddingRow = {
@@ -5291,55 +6095,6 @@ export function insertEmbedding(
 ): boolean {
   return insertEmbeddings(db, [{ hash, seq, pos, embedding, totalChunks, chunkLen }],
     model, embeddedAt, fingerprint, requireActiveDocument) === 1;
-}
-
-function removeIncompleteEmbeddings(db: Database, expectedChunksByHash: Map<string, number>, model: string): number {
-  return withLazyContentVectorMigration(db, () => db.transaction(() => {
-    let removed = 0;
-    const rowsStmt = db.prepare(`SELECT seq FROM content_vectors WHERE hash = ? AND model = ?`);
-    const deleteContentStmt = db.prepare(`DELETE FROM content_vectors WHERE hash = ? AND model = ?`);
-    const deleteVecStmt = db.prepare(`DELETE FROM vectors_vec WHERE hash_seq = ?`);
-
-    for (const [hash, expectedChunks] of expectedChunksByHash) {
-      const rows = rowsStmt.all(hash, model) as { seq: number }[];
-      if (rows.length === 0 || rows.length === expectedChunks) continue;
-
-      for (const row of rows) {
-        deleteVecStmt.run(`${hash}_${row.seq}`);
-      }
-      deleteContentStmt.run(hash, model);
-      removed += rows.length;
-    }
-
-    return removed;
-  }).immediate());
-}
-
-function removeStaleEmbeddingChunks(
-  db: Database,
-  hash: string,
-  model: string,
-  fingerprint: string,
-  scopedProtection?: ScopedHashProtection,
-): void {
-  withLazyContentVectorMigration(db, () => db.transaction(() => {
-    // A5: Protect live active-model vectors for a hash shared with another active collection.
-    if (shouldProtectSharedHash(db, hash, model, fingerprint, scopedProtection)) {
-      return;
-    }
-    const staleRows = db.prepare(`
-      SELECT seq FROM content_vectors
-      WHERE hash = ? AND (model != ? OR embed_fingerprint != ?)
-    `).all(hash, model, fingerprint) as { seq: number }[];
-    if (staleRows.length === 0) return;
-
-    const deleteVector = db.prepare(`DELETE FROM vectors_vec WHERE hash_seq = ?`);
-    for (const row of staleRows) deleteVector.run(`${hash}_${row.seq}`);
-    db.prepare(`
-      DELETE FROM content_vectors
-      WHERE hash = ? AND (model != ? OR embed_fingerprint != ?)
-    `).run(hash, model, fingerprint);
-  }).immediate());
 }
 
 // =============================================================================
@@ -6117,7 +6872,7 @@ export function getStatus(db: Database, model: string = DEFAULT_EMBED_MODEL): In
 
   const totalDocs = (db.prepare(`SELECT COUNT(*) as c FROM documents WHERE active = 1`).get() as { c: number }).c;
   const needsEmbedding = getHashesNeedingEmbedding(db, undefined, model);
-  const hasVectors = !!db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
+  const hasVectors = hasVectorIndex(db);
 
   return {
     totalDocuments: totalDocs,
@@ -6396,9 +7151,7 @@ export async function vectorSearchQuery(
   const effectiveCollections = resolveRetrievalCollections(store.db, collection);
   if (effectiveCollections?.length === 0) return [];
 
-  const hasVectors = !!store.db.prepare(
-    `SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`
-  ).get();
+  const hasVectors = hasVectorIndex(store.db);
   if (!hasVectors) return [];
 
   // Expand query — filter to vec/hyde only (lex queries target FTS, not vector)

@@ -158,10 +158,11 @@ export function putCachedEmbeddingInputs(
   now: string,
   ownerDocumentHash?: string,
   options?: { requireActiveDocument?: boolean },
-): void {
-  if (entries.length === 0) return;
+): string[] {
+  if (entries.length === 0) return [];
   ensureEmbeddingInputCacheTables(db);
   const requireActiveDocument = Boolean(options?.requireActiveDocument);
+  const persistedKeys: string[] = [];
 
   db.transaction(() => {
     const activeStmt = requireActiveDocument
@@ -199,8 +200,10 @@ export function putCachedEmbeddingInputs(
       if (docHash !== undefined) {
         linkOwner.run(docHash, entry.inputKey);
       }
+      persistedKeys.push(entry.inputKey);
     }
   }).immediate();
+  return persistedKeys;
 }
 
 /**
@@ -429,9 +432,16 @@ export function evictEmbeddingInputsToCap(db: Database, options?: { maxEntries?:
  * when both cache tables are empty.
  */
 export function cleanupInactiveEmbeddingInputs(db: Database, options?: { maxEntries?: number }): number {
-  ensureEmbeddingInputCacheTables(db);
-  const hasInputs = db.prepare(`SELECT 1 FROM embedding_inputs LIMIT 1`).get() != null;
-  const hasLinks = db.prepare(`SELECT 1 FROM document_embedding_inputs LIMIT 1`).get() != null;
+  let hasInputs = false;
+  let hasLinks = false;
+  try {
+    hasInputs = db.prepare(`SELECT 1 FROM embedding_inputs LIMIT 1`).get() != null;
+    hasLinks = db.prepare(`SELECT 1 FROM document_embedding_inputs LIMIT 1`).get() != null;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/no such table/i.test(message)) return 0;
+    throw error;
+  }
   if (!hasInputs && !hasLinks) return 0;
 
   releaseInactiveDocumentEmbeddingInputs(db);

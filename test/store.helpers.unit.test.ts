@@ -150,14 +150,20 @@ describe("countOrphanedVectors", () => {
   });
 
   test("returns the COUNT of hashes not referenced by an active document (#768)", () => {
+    let sawLegacyQuery = false;
     const db = {
       prepare: (sql: string) => {
+        if (sql.includes("sqlite_master")) {
+          return { get: () => ({ count: 0 }) };
+        }
         expect(sql).toContain("content_vectors");
         expect(sql).toContain("d.active = 1");
+        sawLegacyQuery = true;
         return { get: () => ({ c: 42 }) };
       },
     } as any;
     expect(countOrphanedVectors(db)).toBe(42);
+    expect(sawLegacyQuery).toBe(true);
   });
 });
 
@@ -169,6 +175,9 @@ describe("cleanupOrphanedVectors", () => {
       }
       if (sql.includes("SELECT 1 FROM vectors_vec LIMIT 0")) {
         return { get: () => { throw new Error("no such module: vec0"); } };
+      }
+      if (sql.includes("embedding_inputs") || sql.includes("document_embedding_inputs")) {
+        throw new Error("no such table: embedding_inputs");
       }
       throw new Error(`Unexpected SQL in test: ${sql}`);
     };
