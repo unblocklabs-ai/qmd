@@ -1,3 +1,4 @@
+import { DEFAULT_DECISIONS_MODEL } from "@unblocklabs/decisions";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -618,13 +619,17 @@ describe("#5 embedQuery & onDegraded, and #8 decisionQuery cause/retries", () =>
         expect(failed.error.code).toBe("backend_unavailable");
       }
 
-      // 4. Hybrid search with onDegraded reports vector lane degradation and still returns BM25 hits.
+      // 4. Hybrid search with onDegraded reports vector lane degradation and still returns BM25 hits
+      //    (even with no CODEX_LB_API_KEY configured in CI).
       const degradedEvents: Array<{ lane: "vec"; error: EmbedError }> = [];
-      const results = await store.search({
-        query: "Vector indexing",
-        skipRerank: true,
-        onDegraded: (info) => degradedEvents.push(info),
-      });
+      const results = await withTempEnv(
+        { CODEX_LB_API_KEY: undefined, CODEX_LB_API_KEY_FILE: undefined },
+        () => store.search({
+          query: "Vector indexing",
+          rerank: false,
+          onDegraded: (info) => degradedEvents.push(info),
+        }),
+      );
       expect(results.length).toBeGreaterThan(0);
       expect(degradedEvents).toHaveLength(1);
       expect(degradedEvents[0]?.lane).toBe("vec");
@@ -632,10 +637,13 @@ describe("#5 embedQuery & onDegraded, and #8 decisionQuery cause/retries", () =>
 
       // 5. Phase 5 F1 / Astra P1: Without onDegraded, hybrid search still preserves BM25 fallback,
       //    and vector-only search entry points degrade to [] instead of throwing.
-      const fallbackHybrid = await store.search({
-        query: "Vector indexing",
-        skipRerank: true,
-      });
+      const fallbackHybrid = await withTempEnv(
+        { CODEX_LB_API_KEY: undefined, CODEX_LB_API_KEY_FILE: undefined },
+        () => store.search({
+          query: "Vector indexing",
+          rerank: false,
+        }),
+      );
       expect(fallbackHybrid.length).toBeGreaterThan(0);
       expect(await store.searchVector("Vector indexing")).toEqual([]);
       const vecDegradedEvents: Array<{ lane: "vec"; error: EmbedError }> = [];
@@ -670,11 +678,14 @@ describe("#5 embedQuery & onDegraded, and #8 decisionQuery cause/retries", () =>
           store.discoverCandidates({ query: "Vector indexing", lane: "vec", limit: 5 }),
         ).rejects.toThrow("SQLITE_IOERR");
         await expect(
-          store.search({
-            query: "Vector indexing",
-            skipRerank: true,
-            onDegraded: (info) => degradedEvents.push(info),
-          }),
+          withTempEnv(
+            { CODEX_LB_API_KEY: undefined, CODEX_LB_API_KEY_FILE: undefined },
+            () => store.search({
+              query: "Vector indexing",
+              rerank: false,
+              onDegraded: (info) => degradedEvents.push(info),
+            }),
+          ),
         ).rejects.toThrow("SQLITE_IOERR");
       } finally {
         store.internal.searchVec = origSearchVec;
@@ -702,7 +713,7 @@ describe("#5 embedQuery & onDegraded, and #8 decisionQuery cause/retries", () =>
           return new Response("upstream overloaded", { status: 503 });
         }
         return Response.json({
-          model: "liquid/d1.2-ultra",
+          model: DEFAULT_DECISIONS_MODEL,
           answers: {
             usefulness: {
               type: "score",

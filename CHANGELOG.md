@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- Fix `phase2-embed-job-cache.test.ts` (`rerank: false` in uncredentialed CI) and align decision-query tests with `@unblocklabs/decisions`'s `DEFAULT_DECISIONS_MODEL` across `>=0.1.2` releases.
+
 ## [3.5.0] - 2026-12-31
 
 ### Features

@@ -1,3 +1,4 @@
+import { DEFAULT_DECISIONS_MODEL } from "@unblocklabs/decisions";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -32,7 +33,7 @@ async function document(path: string, body: string, collection = "docs", modifie
 }
 function score(value: 0 | 1 | 2 | 3) {
   return Response.json({
-    model: "liquid/d1.2-ultra-20261116",
+    model: `${DEFAULT_DECISIONS_MODEL}-20261116`,
     answers: { usefulness: { type: "score", score: value, confidence: 1,
       probabilities: { "0": Number(value === 0), "1": Number(value === 1), "2": Number(value === 2), "3": Number(value === 3) } } },
   });
@@ -267,10 +268,10 @@ test("SDK query retrieves 1.5k per backend, deduplicates excerpts and uses @unbl
   expect(results[0]).toMatchObject({
     file: direct.filepath,
     score: 1,
-    explain: { ranking: "decision", methods: ["vector", "bm25"], policy: "liquid/d1.2-ultra:query-v1" },
+    explain: { ranking: "decision", methods: ["vector", "bm25"], policy: `${DEFAULT_DECISIONS_MODEL}:query-v1` },
   });
   expect(requests[0]!.url).toBe("https://codex.unblocklabs.ai/v1/decisions");
-  expect(requests[0]!.model).toBe("liquid/d1.2-ultra");
+  expect(requests[0]!.model).toBe(DEFAULT_DECISIONS_MODEL);
   expect(requests[0]!.isArrayState).toBe(true);
   expect(requests[0]!.state.timeContext).toEqual({ ...timeContext, asOf: results[0]!.explain!.asOf });
   expect(requests[1]!.state.timeContext).toEqual(requests[0]!.state.timeContext);
@@ -290,8 +291,8 @@ test("custom endpoint paths do not change the Decisions wire format", async () =
     explain: true,
     decisionModel: { ...decisionModel, endpoint },
   });
-  expect(results[0]?.explain?.policy).toBe(`liquid/d1.2-ultra@${endpoint}:query-v1`);
-  expect(requests).toEqual([{ url: endpoint, model: "liquid/d1.2-ultra", state: [expect.objectContaining({ query: "staging" })] }]);
+  expect(results[0]?.explain?.policy).toBe(`${DEFAULT_DECISIONS_MODEL}@${endpoint}:query-v1`);
+  expect(requests).toEqual([{ url: endpoint, model: DEFAULT_DECISIONS_MODEL, state: [expect.objectContaining({ query: "staging" })] }]);
 });
 
 test("BM25 collection and exact-path scopes apply before LIMIT; source attribution is not deduped across files", async () => {
