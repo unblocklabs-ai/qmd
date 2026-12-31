@@ -10,7 +10,7 @@
  * Backends tested:
  *   - bm25: BM25 keyword search (searchLex)
  *   - vector: Vector similarity search (searchVector)
- *   - hybrid: BM25 + vector RRF fusion without reranking
+ *   - hybrid: BM25 + vector best reciprocal retrieval rank without reranking
  *   - full: Full hybrid pipeline with LLM reranking
  */
 
@@ -176,22 +176,16 @@ async function runQuery(
   let resultFiles: string[];
   try {
     resultFiles = await backend.run(store, query, limit, collection);
-  } catch {
-    // Backend may not be available (e.g., no embeddings for vector search)
+  } catch (err) {
+    // Surface backend failure explicitly instead of hiding it as a 0.00 score.
+    const emptyScores = scoreResults([], query.expected_files, query.expected_in_top_k);
     return {
-      precision_at_k: 0,
-      recall: 0,
-      recall_at_1: 0,
-      recall_at_3: 0,
-      recall_at_5: 0,
-      mrr: 0,
-      f1: 0,
-      hits_at_k: 0,
-      total_expected: query.expected_files.length,
+      status: "error",
+      error: err instanceof Error ? err.message : String(err),
+      ...emptyScores,
+      total_expected: emptyScores.unmatched_expected_files.length,
       latency_ms: Date.now() - start,
       top_files: [],
-      matched_files: [],
-      unmatched_expected_files: query.expected_files,
     };
   }
 
@@ -199,8 +193,9 @@ async function runQuery(
   const scores = scoreResults(resultFiles, query.expected_files, query.expected_in_top_k);
 
   return {
+    status: "ok",
     ...scores,
-    total_expected: query.expected_files.length,
+    total_expected: scores.matched_files.length + scores.unmatched_expected_files.length,
     latency_ms,
     top_files: resultFiles.slice(0, 10),
   };
@@ -210,6 +205,7 @@ function formatTable(results: QueryResult[]): string {
   const lines: string[] = [];
   const pad = (s: string, n: number) => s.slice(0, n).padEnd(n);
   const num = (n: number) => n.toFixed(2).padStart(5);
+  const errCell = "ERR".padStart(5);
 
   lines.push(
     `${pad("Query", 25)} ${pad("Backend", 8)} ${pad("P@k", 6)} ${pad("R@1", 6)} ${pad("R@3", 6)} ${pad("R@5", 6)} ${pad("MRR", 6)} ${pad("F1", 6)} ${pad("ms", 8)}`
@@ -218,6 +214,13 @@ function formatTable(results: QueryResult[]): string {
 
   for (const r of results) {
     for (const [backend, br] of Object.entries(r.backends)) {
+      if (br.status === "error") {
+        const detail = br.error ? `  ${br.error}` : "";
+        lines.push(
+          `${pad(r.id, 25)} ${pad(backend, 8)} ${errCell} ${errCell} ${errCell} ${errCell} ${errCell} ${errCell} ${String(Math.round(br.latency_ms)).padStart(7)}ms${detail}`
+        );
+        continue;
+      }
       lines.push(
         `${pad(r.id, 25)} ${pad(backend, 8)} ${num(br.precision_at_k)} ${num(br.recall_at_1)} ${num(br.recall_at_3)} ${num(br.recall_at_5)} ${num(br.mrr)} ${num(br.f1)} ${String(Math.round(br.latency_ms)).padStart(7)}ms`
       );
@@ -240,10 +243,16 @@ function computeSummary(results: QueryResult[]): BenchmarkResult["summary"] {
   }
 
   for (const name of Array.from(backendNames)) {
-    let totalP = 0, totalR = 0, totalR1 = 0, totalR3 = 0, totalR5 = 0, totalMrr = 0, totalF1 = 0, totalLat = 0, count = 0;
+    let totalP = 0, totalR = 0, totalR1 = 0, totalR3 = 0, totalR5 = 0, totalMrr = 0, totalF1 = 0, totalLat = 0;
+    let okCount = 0;
+    let errorCount = 0;
     for (const r of results) {
       const br = r.backends[name];
       if (!br) continue;
+      if (br.status === "error") {
+        errorCount++;
+        continue;
+      }
       totalP += br.precision_at_k;
       totalR += br.recall;
       totalR1 += br.recall_at_1;
@@ -252,18 +261,22 @@ function computeSummary(results: QueryResult[]): BenchmarkResult["summary"] {
       totalMrr += br.mrr;
       totalF1 += br.f1;
       totalLat += br.latency_ms;
-      count++;
+      okCount++;
     }
-    if (count > 0) {
+    const totalCount = okCount + errorCount;
+    if (totalCount > 0) {
       summary[name] = {
-        avg_precision: totalP / count,
-        avg_recall: totalR / count,
-        avg_recall_at_1: totalR1 / count,
-        avg_recall_at_3: totalR3 / count,
-        avg_recall_at_5: totalR5 / count,
-        avg_mrr: totalMrr / count,
-        avg_f1: totalF1 / count,
-        avg_latency_ms: totalLat / count,
+        avg_precision: okCount > 0 ? totalP / okCount : 0,
+        avg_recall: okCount > 0 ? totalR / okCount : 0,
+        avg_recall_at_1: okCount > 0 ? totalR1 / okCount : 0,
+        avg_recall_at_3: okCount > 0 ? totalR3 / okCount : 0,
+        avg_recall_at_5: okCount > 0 ? totalR5 / okCount : 0,
+        avg_mrr: okCount > 0 ? totalMrr / okCount : 0,
+        avg_f1: okCount > 0 ? totalF1 / okCount : 0,
+        avg_latency_ms: okCount > 0 ? totalLat / okCount : 0,
+        ok_count: okCount,
+        error_count: errorCount,
+        total_count: totalCount,
       };
     }
   }
@@ -314,7 +327,9 @@ export function benchSummaryAllZero(
 ): boolean {
   const entries = Object.values(summary);
   if (entries.length === 0) return false;
-  return entries.every(s => s.avg_precision === 0 && s.avg_recall === 0 && s.avg_mrr === 0);
+  const okEntries = entries.filter(s => s.ok_count > 0);
+  if (okEntries.length === 0) return false;
+  return okEntries.every(s => s.avg_precision === 0 && s.avg_recall === 0 && s.avg_mrr === 0);
 }
 
 export function allZeroBenchWarning(collection?: string): string {
@@ -370,7 +385,9 @@ export async function runBenchmark(
         }
         backends[backend.name] = await runQuery(store, backend, query, collection);
         if (!options.json) {
-          process.stderr.write(` ${Math.round(backends[backend.name]!.latency_ms)}ms\n`);
+          const br = backends[backend.name]!;
+          const suffix = br.status === "error" ? ` ERR (${br.error ?? "unknown error"})` : "";
+          process.stderr.write(` ${Math.round(br.latency_ms)}ms${suffix}\n`);
         }
       }
 
@@ -396,6 +413,12 @@ export async function runBenchmark(
   };
 
   // Output
+  const erroredBackends = Object.entries(summary)
+    .filter(([, s]) => s.error_count > 0)
+    .map(([name, s]) => `${name} (${s.error_count}/${s.total_count} failed)`);
+  if (erroredBackends.length > 0) {
+    process.stderr.write(`\nBenchmark backend errors: ${erroredBackends.join(", ")}.\n`);
+  }
   if (benchSummaryAllZero(summary)) {
     process.stderr.write(`\n${allZeroBenchWarning(collection)}\n`);
   }
@@ -409,8 +432,13 @@ export async function runBenchmark(
     const pad = (s: string, n: number) => s.slice(0, n).padEnd(n);
     const num = (n: number) => n.toFixed(3).padStart(6);
     for (const [name, s] of Object.entries(summary)) {
+      if (s.ok_count === 0) {
+        console.log(`  ${pad(name, 8)} ERR (${s.error_count}/${s.total_count} failed)`);
+        continue;
+      }
+      const errSuffix = s.error_count > 0 ? ` (${s.error_count}/${s.total_count} ERR)` : "";
       console.log(
-        `  ${pad(name, 8)} P@k=${num(s.avg_precision)} R@1=${num(s.avg_recall_at_1)} R@3=${num(s.avg_recall_at_3)} R@5=${num(s.avg_recall_at_5)} MRR=${num(s.avg_mrr)} F1=${num(s.avg_f1)} Avg=${Math.round(s.avg_latency_ms)}ms`
+        `  ${pad(name, 8)} P@k=${num(s.avg_precision)} R@1=${num(s.avg_recall_at_1)} R@3=${num(s.avg_recall_at_3)} R@5=${num(s.avg_recall_at_5)} MRR=${num(s.avg_mrr)} F1=${num(s.avg_f1)} Avg=${Math.round(s.avg_latency_ms)}ms${errSuffix}`
       );
     }
   }

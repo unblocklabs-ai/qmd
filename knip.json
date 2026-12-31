@@ -4,6 +4,7 @@
     "src/index.ts",
     "migrate-schema.ts",
     "scripts/repro-metal-rsets-crash.mjs",
+    "scripts/seam-bench.mjs",
     "src/bench-rerank.ts",
     "test/_helpers/*.ts",
     "test/eval-*.ts",

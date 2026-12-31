@@ -33,10 +33,16 @@ export interface BenchmarkFixture {
 }
 
 export interface BackendResult {
+  /** Whether the backend completed or threw an error */
+  status: "ok" | "error";
+  /** Error message when status === "error" */
+  error?: string;
   /** Fraction of top-k results that are relevant */
   precision_at_k: number;
   /** Fraction of expected files found anywhere in results */
   recall: number;
+  /** Fraction of expected files found in top-k results */
+  recall_at_k: number;
   /** Fraction of expected files found in the first result */
   recall_at_1: number;
   /** Fraction of expected files found in the top 3 results */
@@ -45,7 +51,7 @@ export interface BackendResult {
   recall_at_5: number;
   /** Reciprocal rank of first relevant result (1/rank, 0 if not found) */
   mrr: number;
-  /** Harmonic mean of precision_at_k and recall */
+  /** Harmonic mean of precision_at_k and recall_at_k */
   f1: number;
   /** Number of expected files found in top-k */
   hits_at_k: number;
@@ -81,5 +87,8 @@ export interface BenchmarkResult {
     avg_mrr: number;
     avg_f1: number;
     avg_latency_ms: number;
+    ok_count: number;
+    error_count: number;
+    total_count: number;
   }>;
 }

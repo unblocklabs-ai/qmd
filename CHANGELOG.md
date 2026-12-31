@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- Fix benchmark path matching and scoring in `src/bench/score.ts`: require path-component boundaries on suffix matches (`meeting-notes.md` no longer matches `notes.md`), deduplicate result and expected paths, pair matches 1-to-1 (preferring exact matches over suffix matches) so metrics stay bounded in `[0, 1]`, compute true `Precision@k = hitsAtK / k` alongside `recall_at_k`, and compute `f1` as the harmonic mean of `precision_at_k` and `recall_at_k`.
+- Surface benchmark backend exceptions in `src/bench/bench.ts` and `qmd bench` with explicit `status: "ok" | "error"`, `error`, and `ok_count`/`error_count`/`total_count` summary counts instead of disguising failures as `0.00` scores; exclude errored observations from summary averages, render `ERR` in table/summary output, avoid the misleading unindexed-collection warning when all backends fail, and set a non-zero exit code in `qmd bench` when any backend errors.
+
+### Maintenance
+
+- Add offline seam baseline harness (`scripts/seam-bench.mjs`) measuring projected transcript-append re-embedding, unchanged tree `update()`, dense `allowedPaths` vs unfiltered vector scan latency, and missing-root `update()` behavior.
+
 ## [3.4.3] - 2026-12-20
 
 ### Fixes

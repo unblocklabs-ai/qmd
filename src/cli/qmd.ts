@@ -260,6 +260,7 @@ type CliLifecycleWritable = {
 type FinishSuccessfulCliCommandOptions = {
   command: string;
   format?: OutputFormat;
+  exitCode?: number;
   cleanup?: () => Promise<void>;
   stdout?: CliLifecycleWritable;
   stderr?: CliLifecycleWritable;
@@ -294,6 +295,7 @@ async function flushWritable(stream: CliLifecycleWritable): Promise<void> {
  */
 export async function finishSuccessfulCliCommand(options: FinishSuccessfulCliCommandOptions): Promise<void> {
   const stderr = options.stderr ?? process.stderr;
+  const exitCode = options.exitCode ?? 0;
 
   await flushWritable(options.stdout ?? process.stdout);
 
@@ -301,12 +303,12 @@ export async function finishSuccessfulCliCommand(options: FinishSuccessfulCliCom
     await (options.cleanup ?? disposeDefaultLlamaCpp)();
   } catch (error) {
     stderr.write(
-      `QMD Warning: cleanup after successful output failed (${error instanceof Error ? error.message : String(error)}); exiting 0 because command output completed.\n`
+      `QMD Warning: cleanup after successful output failed (${error instanceof Error ? error.message : String(error)}); exiting ${exitCode} because command output completed.\n`
     );
   }
   await flushWritable(stderr);
 
-  process.exitCode = 0;
+  process.exitCode = exitCode;
 }
 
 // Ensure cursor is restored on exit
@@ -4020,6 +4022,8 @@ if (isMain) {
     process.exit(cli.values.help ? 0 : 1);
   }
 
+  let cliExitCode = 0;
+
   switch (cli.command) {
     case "context": {
       const subcommand = cli.args[0];
@@ -4396,12 +4400,15 @@ if (isMain) {
       const { runBenchmark } = await import("../bench/bench.js");
       const benchCollection = cli.opts.collection;
       try {
-        await runBenchmark(fixturePath, {
+        const result = await runBenchmark(fixturePath, {
           json: !!cli.values.json,
           collection: Array.isArray(benchCollection) ? benchCollection[0] : benchCollection,
           dbPath: getDbPath(),
           configPath: configExists() ? getConfigPath() : undefined,
         });
+        if (Object.values(result.summary).some(s => s.error_count > 0)) {
+          cliExitCode = 1;
+        }
       } catch (error) {
         exitWithError(error);
       }
@@ -4629,6 +4636,7 @@ if (isMain) {
     await finishSuccessfulCliCommand({
       command: cli.command,
       format: cli.opts.format,
+      exitCode: cliExitCode,
     });
   }
 
