@@ -1,6 +1,11 @@
 import { getDefaultLlamaCpp } from "./llm.js";
 import { randomUUID } from "node:crypto";
 import { EmbedError, QmdError, isEmbedError } from "./errors.js";
+import {
+  acquireAllowedPathScope,
+  normalizeCollectionSelection,
+  type CompiledAllowedPathScope,
+} from "./retrieval/scope.js";
 import { resolveQueryTimeoutMs } from "./settings.js";
 import {
   chunkDocumentAsync,
@@ -94,19 +99,16 @@ export type DiscoveryCandidate = HybridQueryResult & { method: "vector" | "bm25"
 
 /** Local single-lane discovery: no query expansion, remote scoring or merged cap. */
 export async function discoverCandidates(store: Store, options: CandidateDiscoveryOptions,
-  expression?: string | null): Promise<DiscoveryCandidate[]> {
+  expression?: string | null, compiledAllowedPathScope?: CompiledAllowedPathScope): Promise<DiscoveryCandidate[]> {
   if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 1500) throw new Error("discovery limit must be from 1 to 1500");
   if (!options.query.trim() || options.query.length > MAX_QUERY_EXCERPT_CHARS || (options.intent?.length ?? 0) > MAX_QUERY_EXCERPT_CHARS) {
     throw new Error("discovery query and intent must each be at most 12000 characters; query must not be blank");
   }
   options.signal?.throwIfAborted();
   // #15: Preserve explicit empty collection scope without firing hooks or retrieval.
-  if (options.collection !== undefined) {
-    const scoped = (typeof options.collection === "string" ? [options.collection] : Array.from(options.collection))
-      .map(c => c.trim())
-      .filter(Boolean);
-    if (scoped.length === 0) return [];
-  }
+  const collectionSelection = normalizeCollectionSelection(options.collection);
+  if (collectionSelection.kind === "none") return [];
+  const effectiveAllowedPaths = compiledAllowedPathScope ?? options.allowedPaths;
   const candidates = new Map<string, DiscoveryCandidate>();
   const add = (hit: HybridQueryResult, method: DiscoveryCandidate["method"], rank: number) => {
     if (!hit.bestChunk.trim() || hit.bestChunk.length > MAX_QUERY_EXCERPT_CHARS) return;
@@ -126,11 +128,11 @@ export async function discoverCandidates(store: Store, options: CandidateDiscove
       hits = notifyDegraded
         ? await store.searchVec(
           options.query, embedModel, options.limit, options.collection,
-          undefined, undefined, options.trace, options.allowedPaths, notifyDegraded,
+          undefined, undefined, options.trace, effectiveAllowedPaths, notifyDegraded,
         )
         : await store.searchVec(
           options.query, embedModel, options.limit, options.collection,
-          undefined, undefined, options.trace, options.allowedPaths,
+          undefined, undefined, options.trace, effectiveAllowedPaths,
         );
     } catch (error) {
       if (options.signal?.aborted) throw error;
@@ -159,9 +161,9 @@ export async function discoverCandidates(store: Store, options: CandidateDiscove
     const terms = expression === undefined
       ? queryTerms(options.query).map(term => `"${normalizeCjkForFTS(term).trim()}"`).join(" OR ") : expression;
     if (!terms) return [];
-    const collections = typeof options.collection === "string" ? [options.collection] : options.collection;
+    const collections = collectionSelection.kind === "selected" ? collectionSelection.names : undefined;
     const marker = `qmd-match-${randomUUID()}`;
-    const rows = searchRankedFTS(store.db, terms, options.limit, collections, options.allowedPaths, marker);
+    const rows = searchRankedFTS(store.db, terms, options.limit, collections, effectiveAllowedPaths, marker);
     const embedModel = (store.llm ?? getDefaultLlamaCpp()).embedModelName;
     const embedFingerprint = getEmbeddingFingerprint(embedModel, getEmbeddingChunkStrategy(store.db));
     for (const [rank, row] of rows.entries()) {
@@ -211,12 +213,8 @@ export async function decisionQuery(store: Store, query: string, options: Hybrid
     : (options.signal ?? timeoutSignal ?? new AbortController().signal);
   signal.throwIfAborted();
   // #15: Preserve explicit empty collection scope before credential checks or retrieval.
-  if (options.collection !== undefined) {
-    const scoped = (typeof options.collection === "string" ? [options.collection] : Array.from(options.collection))
-      .map(c => c.trim())
-      .filter(Boolean);
-    if (scoped.length === 0) return [];
-  }
+  const collectionSelection = normalizeCollectionSelection(options.collection);
+  if (collectionSelection.kind === "none") return [];
   // Credential resolution precedes retrieval. No local-reranker fallback or guessed key.
   const decision = options.skipRerank ? undefined : await resolveQueryDecisionContext(options.decisionModel);
   const apiKey = decision?.apiKey;
@@ -263,14 +261,26 @@ export async function decisionQuery(store: Store, query: string, options: Hybrid
       }
     } else candidates.set(key, { ...hit, methods: [method], retrievalScore });
   };
-  for (const request of requests) {
-    signal.throwIfAborted();
-    // Embeddings remain sequential, matching the native store concurrency contract.
-    const hits = await discoverCandidates(store, { ...options, signal, query: request.query,
-      lane: request.type === "lex" ? "lex" : "vec", limit: perMethod }, request.expression);
-    for (const { method, rank, ...hit } of hits) {
-      add(hit, method, rank);
+  // Compile allowedPaths once across all retrieval lanes (FTS + vector) to avoid
+  // double temp-table materialization, releasing immediately after discovery.
+  const candidateCollections = collectionSelection.kind === "selected" ? collectionSelection.names : undefined;
+  const acquiredScope = acquireAllowedPathScope(store.db, options.allowedPaths, candidateCollections);
+  try {
+    for (const request of requests) {
+      signal.throwIfAborted();
+      // Embeddings remain sequential, matching the native store concurrency contract.
+      const hits = await discoverCandidates(
+        store,
+        { ...options, signal, query: request.query, lane: request.type === "lex" ? "lex" : "vec", limit: perMethod },
+        request.expression,
+        acquiredScope.scope,
+      );
+      for (const { method, rank, ...hit } of hits) {
+        add(hit, method, rank);
+      }
     }
+  } finally {
+    acquiredScope.release();
   }
   const shortlist = [...candidates.values()].sort((a, b) => b.retrievalScore - a.retrievalScore)
     .slice(0, candidateLimit);

@@ -36,8 +36,24 @@ import {
   type SourceUnavailable,
   type SourceUnavailableReason,
 } from "./sync/reconcile.js";
+import {
+  CompiledAllowedPathScope,
+  acquireAllowedPathScope,
+  estimateScopeDensity,
+  shouldUseUnfilteredKnn,
+  type AllowedDocumentPaths,
+  type AllowedPathScopeInput,
+  type AllowedPathScopeStats,
+} from "./retrieval/scope.js";
+import { resolveSuggestionBudget, type ChangeDetectionMode } from "./settings.js";
 export { escapeLikePattern, isDocid, normalizeDocid };
-export type { ReindexProgress, ReindexResult, SourceUnavailable, SourceUnavailableReason };
+export type {
+  AllowedDocumentPaths,
+  ReindexProgress,
+  ReindexResult,
+  SourceUnavailable,
+  SourceUnavailableReason,
+};
 import {
   LlamaCpp,
   getDefaultLlamaCpp,
@@ -396,17 +412,41 @@ export function findCodeFences(text: string): CodeFenceRegion[] {
 }
 
 /**
- * Check if a position is inside a code fence region.
+ * Check if a position is inside a sorted, non-overlapping code fence region.
+ * Uses binary search for O(log F) lookups on large documents.
  */
 export function isInsideCodeFence(pos: number, fences: CodeFenceRegion[]): boolean {
-  return fences.some(f => pos > f.start && pos < f.end);
+  const len = fences.length;
+  if (len === 0) return false;
+  if (len <= 4) {
+    for (let i = 0; i < len; i++) {
+      const f = fences[i]!;
+      if (pos > f.start && pos < f.end) return true;
+    }
+    return false;
+  }
+  let lo = 0;
+  let hi = len - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const fence = fences[mid]!;
+    if (pos <= fence.start) {
+      hi = mid - 1;
+    } else if (pos >= fence.end) {
+      lo = mid + 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Find the best cut position using scored break points with distance decay.
  *
  * Uses squared distance for gentler early decay - headings far back still win
- * over low-quality breaks near the target.
+ * over low-quality breaks near the target. Uses binary search + moving fence
+ * cursor over sorted breakPoints/codeFences for O(log B + W) per chunk.
  *
  * @param breakPoints - Pre-scanned break points from scanBreakPoints()
  * @param targetCharPos - The ideal cut position (e.g., maxChars boundary)
@@ -422,16 +462,56 @@ export function findBestCutoff(
   decayFactor: number = 0.7,
   codeFences: CodeFenceRegion[] = []
 ): number {
+  const bpLen = breakPoints.length;
+  if (bpLen === 0) return targetCharPos;
+
   const windowStart = targetCharPos - windowChars;
   let bestScore = -1;
   let bestPos = targetCharPos;
 
-  for (const bp of breakPoints) {
-    if (bp.pos < windowStart) continue;
+  // Binary search for the first breakpoint with pos >= windowStart.
+  let lo = 0;
+  let hi = bpLen;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (breakPoints[mid]!.pos < windowStart) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+
+  // Binary search for the first code fence with end > windowStart, then advance monotonically.
+  const fenceLen = codeFences.length;
+  let fenceIdx = 0;
+  if (fenceLen > 0) {
+    let flo = 0;
+    let fhi = fenceLen;
+    while (flo < fhi) {
+      const mid = (flo + fhi) >>> 1;
+      if (codeFences[mid]!.end <= windowStart) {
+        flo = mid + 1;
+      } else {
+        fhi = mid;
+      }
+    }
+    fenceIdx = flo;
+  }
+
+  for (let i = lo; i < bpLen; i++) {
+    const bp = breakPoints[i]!;
     if (bp.pos > targetCharPos) break;  // sorted, so we can stop
 
-    // Skip break points inside code fences
-    if (isInsideCodeFence(bp.pos, codeFences)) continue;
+    // Skip break points inside code fences using moving cursor.
+    if (fenceLen > 0) {
+      while (fenceIdx < fenceLen && codeFences[fenceIdx]!.end <= bp.pos) {
+        fenceIdx++;
+      }
+      if (fenceIdx < fenceLen) {
+        const fence = codeFences[fenceIdx]!;
+        if (bp.pos > fence.start && bp.pos < fence.end) continue;
+      }
+    }
 
     const distance = targetCharPos - bp.pos;
     // Squared distance decay: gentle early, steep late
@@ -1038,20 +1118,17 @@ function containsCjk(text: string): boolean {
   return CJK_CHAR_PATTERN.test(text);
 }
 
+function splitPunctuatedTerm(term: string): string[] {
+  return normalizeCjkForFTS(term)
+    .split(/[^\p{L}\p{M}\p{N}'_]+/u)
+    .map(part => sanitizeFTS5Term(part))
+    .filter(Boolean);
+}
+
 function sanitizeFTS5Phrase(phrase: string): string {
-  // Dotted tokens (1.0.21, 2026.4.10) are indexed as adjacent parts by the
-  // porter unicode61 tokenizer. Stripping the dots would produce "1021",
-  // which never matches — split them into phrase terms instead (#757).
-  return normalizeCjkForFTS(phrase)
-    .split(/\s+/)
-    .flatMap(t => {
-      if (isDottedToken(t)) {
-        return t.split('.').map(p => sanitizeFTS5Term(p)).filter(p => p);
-      }
-      const sanitized = sanitizeFTS5Term(t);
-      return sanitized ? [sanitized] : [];
-    })
-    .join(' ');
+  // Split internal punctuation separators (., /, :, @, -, etc.) into adjacent
+  // phrase tokens matching how the porter unicode61 tokenizer indexes them (#757, #9).
+  return splitPunctuatedTerm(phrase).join(' ');
 }
 
 function getUserVersion(db: Database): number {
@@ -1060,31 +1137,13 @@ function getUserVersion(db: Database): number {
   return typeof value === "number" ? value : Number(value) || 0;
 }
 
-// FTS sync triggers keep documents_fts current for callers that write directly
-// to documents (production indexing rebuilds FTS in TypeScript to normalize CJK
-// first). The bodies use DROP+CREATE rather than CREATE IF NOT EXISTS so a
-// changed body propagates to existing databases. DROP and CREATE are separate
-// autocommit statements, so concurrent opens of one database interleave across
-// connections (A drops, B drops, A creates, B creates -> "trigger already
-// exists"); busy_timeout serializes individual statements but not the pair.
-// Gate the work behind PRAGMA user_version and apply it inside one IMMEDIATE
-// transaction: the DROP+CREATE pair is atomic across connections, and a
-// double-checked read skips it once any process has stamped the version.
+// Single-write FTS (B8): TypeScript write helpers populate CJK-normalized FTS rows
+// once via writeDocumentFts(). Drop the legacy raw documents_ai / documents_au
+// triggers that wrote un-normalized rows only for rebuildDocumentFTS() to delete
+// and rewrite them, keeping only lightweight delete/deactivation cleanup triggers.
 function installFtsSyncTriggers(db: Database): void {
   db.exec(`DROP TRIGGER IF EXISTS documents_ai`);
-  db.exec(`
-    CREATE TRIGGER documents_ai AFTER INSERT ON documents
-    WHEN new.active = 1
-    BEGIN
-      INSERT INTO documents_fts(rowid, filepath, title, body)
-      SELECT
-        new.id,
-        new.collection || '/' || new.path,
-        new.title,
-        (SELECT doc FROM content WHERE hash = new.hash)
-      WHERE new.active = 1;
-    END
-  `);
+  db.exec(`DROP TRIGGER IF EXISTS documents_au`);
 
   db.exec(`DROP TRIGGER IF EXISTS documents_ad`);
   db.exec(`
@@ -1093,32 +1152,37 @@ function installFtsSyncTriggers(db: Database): void {
     END
   `);
 
-  db.exec(`DROP TRIGGER IF EXISTS documents_au`);
+  db.exec(`DROP TRIGGER IF EXISTS documents_au_deactivate`);
   db.exec(`
-    CREATE TRIGGER documents_au AFTER UPDATE ON documents
+    CREATE TRIGGER documents_au_deactivate AFTER UPDATE OF active ON documents
+    WHEN new.active = 0
     BEGIN
-      -- Delete from FTS if no longer active
-      DELETE FROM documents_fts WHERE rowid = old.id AND new.active = 0;
-
-      -- Update FTS if still/newly active
-      INSERT OR REPLACE INTO documents_fts(rowid, filepath, title, body)
-      SELECT
-        new.id,
-        new.collection || '/' || new.path,
-        new.title,
-        (SELECT doc FROM content WHERE hash = new.hash)
-      WHERE new.active = 1;
+      DELETE FROM documents_fts WHERE rowid = old.id;
     END
   `);
 }
 
+function ftsSyncTriggersAreCurrent(db: Database): boolean {
+  if (getUserVersion(db) < STORE_SCHEMA_VERSION) return false;
+  const rows = db.prepare(
+    `SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'documents'`
+  ).all() as { name: string }[];
+  const names = new Set(rows.map(r => r.name));
+  return !names.has("documents_ai")
+    && !names.has("documents_au")
+    && names.has("documents_ad")
+    && names.has("documents_au_deactivate");
+}
+
 function applyFtsSyncTriggers(db: Database): void {
-  if (getUserVersion(db) >= STORE_SCHEMA_VERSION) return;
+  if (ftsSyncTriggersAreCurrent(db)) return;
   db.exec(`BEGIN IMMEDIATE`);
   try {
-    if (getUserVersion(db) < STORE_SCHEMA_VERSION) {
+    if (!ftsSyncTriggersAreCurrent(db)) {
       installFtsSyncTriggers(db);
-      db.exec(`PRAGMA user_version = ${STORE_SCHEMA_VERSION}`);
+      if (getUserVersion(db) < STORE_SCHEMA_VERSION) {
+        db.exec(`PRAGMA user_version = ${STORE_SCHEMA_VERSION}`);
+      }
     }
     db.exec(`COMMIT`);
   } catch (err) {
@@ -1195,6 +1259,7 @@ function recreateDocumentsFts(db: Database): void {
   db.exec(`DROP TRIGGER IF EXISTS documents_ai`);
   db.exec(`DROP TRIGGER IF EXISTS documents_ad`);
   db.exec(`DROP TRIGGER IF EXISTS documents_au`);
+  db.exec(`DROP TRIGGER IF EXISTS documents_au_deactivate`);
   db.exec(`DROP TABLE IF EXISTS documents_fts`);
   createDocumentsFtsTable(db);
   db.exec(`DELETE FROM store_config WHERE key = 'fts_cjk_normalized_version'`);
@@ -1360,9 +1425,11 @@ function initializeDatabase(db: Database): void {
     CREATE TABLE IF NOT EXISTS content (
       hash TEXT PRIMARY KEY,
       doc TEXT NOT NULL,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      byte_length INTEGER
     )
   `);
+  ensureContentByteLengthColumn(db);
 
   // Documents table - file system layer mapping virtual paths to content hashes
   // Collections are now managed in ~/.config/qmd/index.yml
@@ -1378,6 +1445,15 @@ function initializeDatabase(db: Database): void {
       active INTEGER NOT NULL DEFAULT 1,
       FOREIGN KEY (hash) REFERENCES content(hash) ON DELETE CASCADE,
       UNIQUE(collection, path)
+    )
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS file_observations (
+      document_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+      size_bytes INTEGER NOT NULL,
+      mtime_ns TEXT NOT NULL,
+      normalizer_version TEXT NOT NULL
     )
   `);
 
@@ -1459,6 +1535,40 @@ function initializeDatabase(db: Database): void {
 // =============================================================================
 // Store Collections — DB accessor functions
 // =============================================================================
+
+const contentByteLengthColumnCache = new WeakMap<Database, boolean>();
+
+function hasContentByteLengthColumn(db: Database): boolean {
+  const cached = contentByteLengthColumnCache.get(db);
+  if (cached !== undefined) return cached;
+  const exists = !!db.prepare(
+    "SELECT 1 FROM pragma_table_info('content') WHERE name = 'byte_length'"
+  ).get();
+  contentByteLengthColumnCache.set(db, exists);
+  return exists;
+}
+
+function contentByteLengthExpr(db: Database, alias: string = "content"): string {
+  return hasContentByteLengthColumn(db)
+    ? `COALESCE(${alias}.byte_length, length(CAST(${alias}.doc AS BLOB)))`
+    : `length(CAST(${alias}.doc AS BLOB))`;
+}
+
+function ensureContentByteLengthColumn(db: Database): void {
+  const hasCol = () => !!db.prepare(
+    "SELECT 1 FROM pragma_table_info('content') WHERE name = 'byte_length'"
+  ).get();
+  if (hasCol()) {
+    contentByteLengthColumnCache.set(db, true);
+    return;
+  }
+  db.transaction(() => {
+    if (!hasCol()) {
+      db.exec("ALTER TABLE content ADD COLUMN byte_length INTEGER");
+    }
+  }).immediate();
+  contentByteLengthColumnCache.set(db, true);
+}
 
 function ensureProjectedCollectionColumn(db: Database): void {
   const hasProjectedColumn = () => !!db.prepare(
@@ -1734,8 +1844,8 @@ export type Store = {
   toVirtualPath: (absolutePath: string) => string | null;
 
   // Search
-  searchFTS: (query: string, limit?: number, collectionName?: string | readonly string[], allowedPaths?: AllowedDocumentPaths) => SearchResult[];
-  searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths, onEmbedError?: (error: EmbedError) => void) => Promise<SearchResult[]>;
+  searchFTS: (query: string, limit?: number, collectionName?: string | readonly string[], allowedPaths?: AllowedPathScopeInput) => SearchResult[];
+  searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], trace?: VectorSearchTrace, allowedPaths?: AllowedPathScopeInput, onEmbedError?: (error: EmbedError) => void) => Promise<SearchResult[]>;
 
   // Query expansion & reranking
   expandQuery: (query: string, model?: string) => Promise<ExpandedQuery[]>;
@@ -1788,6 +1898,8 @@ export async function reindexCollection(
     onProgress?: (info: ReindexProgress) => void;
     /** Files per batch before yielding to the event loop (default 8; 0 disables). */
     yieldEveryFiles?: number;
+    /** Change detection strategy ('stat' skips reading unchanged files; 'hash' always hashes). */
+    changeDetection?: ChangeDetectionMode;
   }
 ): Promise<ReindexResult> {
   return reconcileCollection(
@@ -1806,11 +1918,11 @@ export async function reindexCollection(
       updateDocumentTitle,
       insertContent,
       updateDocument,
-      insertDocument,
+      insertDocument: insertDocumentReturningId,
       bumpCollectionGeneration,
       getActiveDocumentPaths,
-      deactivateDocument,
       cleanupOrphanedContent,
+      cleanupOrphanedVectors,
     },
     collectionPath,
     globPattern,
@@ -2242,7 +2354,7 @@ export function createStore(dbPath?: string): Store {
 
     // Search
     searchFTS: (query, limit, collectionName, allowedPaths) => searchFTS(db, query, limit, collectionName, allowedPaths),
-    searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths, onEmbedError?: (error: EmbedError) => void) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), trace, allowedPaths, onEmbedError),
+    searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], trace?: VectorSearchTrace, allowedPaths?: AllowedPathScopeInput, onEmbedError?: (error: EmbedError) => void) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), trace, allowedPaths, onEmbedError),
 
     // Query expansion & reranking
     expandQuery: (query: string, model?: string) => expandQuery(query, model ?? store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL, db, store.llm),
@@ -2571,7 +2683,7 @@ export function setCachedResult(db: Database, cacheKey: string, result: string):
   }
 }
 
-export function clearCache(db: Database): void {
+function clearCache(db: Database): void {
   db.exec(`DELETE FROM llm_cache`);
 }
 
@@ -2850,6 +2962,23 @@ function validateProjectedPath(path: string): void {
   }
 }
 
+const fileObservationsTableCache = new WeakMap<Database, boolean>();
+
+function hasFileObservationsTable(db: Database): boolean {
+  const cached = fileObservationsTableCache.get(db);
+  if (cached !== undefined) return cached;
+  const exists = !!db.prepare(
+    `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'file_observations'`
+  ).get();
+  fileObservationsTableCache.set(db, exists);
+  return exists;
+}
+
+function deleteFileObservation(db: Database, documentId: number): void {
+  if (!hasFileObservationsTable(db)) return;
+  db.prepare(`DELETE FROM file_observations WHERE document_id = ?`).run(documentId);
+}
+
 function writeProjectedDocument(db: Database, collection: string, doc: ProjectedDocument, now: string) {
   validateProjectedPath(doc.path);
   const hash = documentHash(doc.content);
@@ -2866,12 +2995,14 @@ function writeProjectedDocument(db: Database, collection: string, doc: Projected
     if (previous) {
       db.prepare("UPDATE documents SET hash = ?, title = ?, created_at = ?, modified_at = ?, active = 1 WHERE id = ?")
         .run(hash, title, createdAt, modifiedAt, previous.id);
+      // Invalidate any prior filesystem stat observation so switching filesystem -> projected -> filesystem never hides edits.
+      deleteFileObservation(db, previous.id);
       if (previous.active && previous.hash !== hash) {
         transferDocumentEmbeddingInputs(db, previous.hash, hash);
       }
-      rebuildDocumentFTS(db, previous.id);
+      writeDocumentFts(db, previous.id, `${collection}/${doc.path}`, title, doc.content);
     } else {
-      insertDocument(db, collection, doc.path, title, hash, createdAt, modifiedAt);
+      insertDocumentReturningId(db, collection, doc.path, title, hash, createdAt, modifiedAt, doc.content);
     }
   }
   return { changed, hash, docid: getDocid(hash) };
@@ -3039,8 +3170,33 @@ export function extractTitle(content: string, filename: string): string {
  * Uses INSERT OR IGNORE so duplicate hashes are skipped.
  */
 export function insertContent(db: Database, hash: string, content: string, createdAt: string): void {
-  db.prepare(`INSERT OR IGNORE INTO content (hash, doc, created_at) VALUES (?, ?, ?)`)
-    .run(hash, content, createdAt);
+  if (hasContentByteLengthColumn(db)) {
+    const byteLength = Buffer.byteLength(content, "utf8");
+    db.prepare(`INSERT OR IGNORE INTO content (hash, doc, created_at, byte_length) VALUES (?, ?, ?, ?)`)
+      .run(hash, content, createdAt, byteLength);
+  } else {
+    db.prepare(`INSERT OR IGNORE INTO content (hash, doc, created_at) VALUES (?, ?, ?)`)
+      .run(hash, content, createdAt);
+  }
+}
+
+function writeDocumentFts(
+  db: Database,
+  documentId: number,
+  filepath: string,
+  title: string,
+  body: string,
+): void {
+  db.prepare(`DELETE FROM documents_fts WHERE rowid = ?`).run(documentId);
+  db.prepare(`
+    INSERT INTO documents_fts(rowid, filepath, title, body)
+    VALUES (?, ?, ?, ?)
+  `).run(
+    documentId,
+    normalizeCjkForFTS(filepath),
+    normalizeCjkForFTS(title),
+    normalizeCjkForFTS(body),
+  );
 }
 
 function rebuildDocumentFTS(db: Database, documentId: number): void {
@@ -3051,18 +3207,42 @@ function rebuildDocumentFTS(db: Database, documentId: number): void {
     WHERE d.id = ? AND d.active = 1
   `).get(documentId) as { id: number; collection: string; path: string; title: string; body: string } | undefined;
 
-  db.prepare(`DELETE FROM documents_fts WHERE rowid = ?`).run(documentId);
-  if (!row) return;
+  if (!row) {
+    db.prepare(`DELETE FROM documents_fts WHERE rowid = ?`).run(documentId);
+    return;
+  }
 
-  db.prepare(`
-    INSERT INTO documents_fts(rowid, filepath, title, body)
-    VALUES (?, ?, ?, ?)
-  `).run(
-    row.id,
-    normalizeCjkForFTS(`${row.collection}/${row.path}`),
-    normalizeCjkForFTS(row.title),
-    normalizeCjkForFTS(row.body)
-  );
+  writeDocumentFts(db, row.id, `${row.collection}/${row.path}`, row.title, row.body);
+}
+
+function insertDocumentReturningId(
+  db: Database,
+  collectionName: string,
+  path: string,
+  title: string,
+  hash: string,
+  createdAt: string,
+  modifiedAt: string,
+  body?: string,
+): number {
+  const row = db.prepare(`
+    INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
+    VALUES (?, ?, ?, ?, ?, ?, 1)
+    ON CONFLICT(collection, path) DO UPDATE SET
+      title = excluded.title,
+      hash = excluded.hash,
+      modified_at = excluded.modified_at,
+      active = 1
+    RETURNING id
+  `).get(collectionName, path, title, hash, createdAt, modifiedAt) as { id: number } | undefined;
+
+  if (!row) return 0;
+  if (body !== undefined) {
+    writeDocumentFts(db, row.id, `${collectionName}/${path}`, title, body);
+  } else {
+    rebuildDocumentFTS(db, row.id);
+  }
+  return row.id;
 }
 
 /**
@@ -3077,18 +3257,7 @@ export function insertDocument(
   createdAt: string,
   modifiedAt: string
 ): void {
-  db.prepare(`
-    INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
-    VALUES (?, ?, ?, ?, ?, ?, 1)
-    ON CONFLICT(collection, path) DO UPDATE SET
-      title = excluded.title,
-      hash = excluded.hash,
-      modified_at = excluded.modified_at,
-      active = 1
-  `).run(collectionName, path, title, hash, createdAt, modifiedAt);
-
-  const row = db.prepare(`SELECT id FROM documents WHERE collection = ? AND path = ?`).get(collectionName, path) as { id: number } | undefined;
-  if (row) rebuildDocumentFTS(db, row.id);
+  insertDocumentReturningId(db, collectionName, path, title, hash, createdAt, modifiedAt);
 }
 
 /**
@@ -3207,15 +3376,24 @@ function updateDocument(
   documentId: number,
   title: string,
   hash: string,
-  modifiedAt: string
+  modifiedAt: string,
+  body?: string,
 ): void {
-  const previous = db.prepare(`SELECT hash, active FROM documents WHERE id = ?`).get(documentId) as { hash: string; active: number } | undefined;
+  const previous = db.prepare(`SELECT collection, path, hash, active FROM documents WHERE id = ?`).get(documentId) as
+    | { collection: string; path: string; hash: string; active: number }
+    | undefined;
   db.prepare(`UPDATE documents SET title = ?, hash = ?, modified_at = ? WHERE id = ?`)
     .run(title, hash, modifiedAt, documentId);
+  // Invalidate any stale stat observation on non-filesystem writes (reconcileCollection upserts a fresh one right after).
+  deleteFileObservation(db, documentId);
   if (previous && previous.active === 1 && previous.hash !== hash) {
     transferDocumentEmbeddingInputs(db, previous.hash, hash);
   }
-  rebuildDocumentFTS(db, documentId);
+  if (previous && previous.active === 1 && body !== undefined) {
+    writeDocumentFts(db, documentId, `${previous.collection}/${previous.path}`, title, body);
+  } else {
+    rebuildDocumentFTS(db, documentId);
+  }
 }
 
 /**
@@ -3447,24 +3625,55 @@ export async function chunkDocumentByTokens(
 // Fuzzy matching
 // =============================================================================
 
-function levenshtein(a: string, b: string): number {
-  const m = a.length, n = b.length;
+/**
+ * Threshold-banded 2-row rolling Levenshtein distance (A6).
+ * Returns `maxDistance + 1` as soon as the edit distance is guaranteed to exceed
+ * `maxDistance`, avoiding O(m * n) matrix allocations across large file lists.
+ */
+function boundedLevenshtein(a: string, b: string, maxDistance: number): number {
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > maxDistance) return maxDistance + 1;
   if (m === 0) return n;
   if (n === 0) return m;
-  const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
-  for (let i = 0; i <= m; i++) dp[i]![0] = i;
-  for (let j = 0; j <= n; j++) dp[0]![j] = j;
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[i]![j] = Math.min(
-        dp[i - 1]![j]! + 1,
-        dp[i]![j - 1]! + 1,
-        dp[i - 1]![j - 1]! + cost
-      );
-    }
+
+  // Ensure the inner dimension is the shorter string for minimal row width.
+  if (m < n) return boundedLevenshtein(b, a, maxDistance);
+
+  const inf = maxDistance + 1;
+  let prev = new Int32Array(n + 1);
+  let curr = new Int32Array(n + 1);
+  for (let j = 0; j <= n; j++) {
+    prev[j] = j <= maxDistance ? j : inf;
   }
-  return dp[m]![n]!;
+
+  for (let i = 1; i <= m; i++) {
+    const jStart = Math.max(1, i - maxDistance);
+    const jEnd = Math.min(n, i + maxDistance);
+    curr[0] = i <= maxDistance ? i : inf;
+    if (jStart > 1) curr[jStart - 1] = inf;
+
+    let rowMin = curr[0]!;
+    const aCode = a.charCodeAt(i - 1);
+    for (let j = jStart; j <= jEnd; j++) {
+      const cost = aCode === b.charCodeAt(j - 1) ? 0 : 1;
+      const del = prev[j]! + 1;
+      const ins = curr[j - 1]! + 1;
+      const sub = prev[j - 1]! + cost;
+      const val = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (jEnd < n) curr[jEnd + 1] = inf;
+
+    if (rowMin > maxDistance) return inf;
+
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  return prev[n]!;
 }
 
 type DocidLookupResult =
@@ -3528,40 +3737,80 @@ function findDocumentByDocid(db: Database, docid: string): { filepath: string; h
 }
 
 export function findSimilarFiles(db: Database, query: string, maxDistance: number = 3, limit: number = 5): string[] {
+  const budget = resolveSuggestionBudget();
+  const allFiles = budget > 0
+    ? db.prepare(`SELECT d.path FROM documents d WHERE d.active = 1 LIMIT ?`).all(budget) as { path: string }[]
+    : db.prepare(`SELECT d.path FROM documents d WHERE d.active = 1`).all() as { path: string }[];
+  const queryLower = query.toLowerCase();
+  const queryLen = queryLower.length;
+  const scored: { path: string; dist: number }[] = [];
+  for (const f of allFiles) {
+    const candidateLower = f.path.toLowerCase();
+    if (Math.abs(candidateLower.length - queryLen) > maxDistance) continue;
+    const dist = boundedLevenshtein(candidateLower, queryLower, maxDistance);
+    if (dist <= maxDistance) {
+      scored.push({ path: f.path, dist });
+    }
+  }
+  scored.sort((a, b) => a.dist - b.dist);
+  return scored.slice(0, limit).map(f => f.path);
+}
+
+const MULTI_GET_ID_BATCH_SIZE = 500;
+
+function matchDocumentIdsByGlob(db: Database, pattern: string): { id: number; filepath: string; displayPath: string }[] {
   const allFiles = db.prepare(`
-    SELECT d.path
+    SELECT d.id, d.path, d.collection
     FROM documents d
     WHERE d.active = 1
-  `).all() as { path: string }[];
-  const queryLower = query.toLowerCase();
-  const scored = allFiles
-    .map(f => ({ path: f.path, dist: levenshtein(f.path.toLowerCase(), queryLower) }))
-    .filter(f => f.dist <= maxDistance)
-    .sort((a, b) => a.dist - b.dist)
-    .slice(0, limit);
-  return scored.map(f => f.path);
+  `).all() as { id: number; path: string; collection: string }[];
+
+  const isMatch = picomatch(pattern);
+  const matched: { id: number; filepath: string; displayPath: string }[] = [];
+  for (const f of allFiles) {
+    const virtualPath = `qmd://${f.collection}/${f.path}`;
+    if (isMatch(virtualPath) || isMatch(f.path) || isMatch(`${f.collection}/${f.path}`)) {
+      matched.push({
+        id: f.id,
+        filepath: virtualPath,
+        displayPath: f.path,
+      });
+    }
+  }
+  return matched;
 }
 
 export function matchFilesByGlob(db: Database, pattern: string): { filepath: string; displayPath: string; bodyLength: number }[] {
-  const allFiles = db.prepare(`
-    SELECT
-      'qmd://' || d.collection || '/' || d.path as virtual_path,
-      LENGTH(content.doc) as body_length,
-      d.path,
-      d.collection
-    FROM documents d
-    JOIN content ON content.hash = d.hash
-    WHERE d.active = 1
-  `).all() as { virtual_path: string; body_length: number; path: string; collection: string }[];
+  return db.transaction(() => {
+    const matched = matchDocumentIdsByGlob(db, pattern);
+    if (matched.length === 0) return [];
 
-  const isMatch = picomatch(pattern);
-  return allFiles
-    .filter(f => isMatch(f.virtual_path) || isMatch(f.path) || isMatch(f.collection + '/' + f.path))
-    .map(f => ({
-      filepath: f.virtual_path,  // Virtual path for precise lookup
-      displayPath: f.path,        // Relative path for display
-      bodyLength: f.body_length
-    }));
+    const byteLenSql = contentByteLengthExpr(db, "c");
+    const lengthsById = new Map<number, number>();
+    for (let i = 0; i < matched.length; i += MULTI_GET_ID_BATCH_SIZE) {
+      const batch = matched.slice(i, i + MULTI_GET_ID_BATCH_SIZE);
+      const placeholders = batch.map(() => "?").join(",");
+      const rows = db.prepare(`
+        SELECT d.id, ${byteLenSql} AS body_length
+        FROM documents d
+        JOIN content c ON c.hash = d.hash
+        WHERE d.id IN (${placeholders}) AND d.active = 1
+      `).all(...batch.map(m => m.id)) as { id: number; body_length: number }[];
+      for (const row of rows) {
+        lengthsById.set(row.id, row.body_length);
+      }
+    }
+
+    return matched.flatMap(m => {
+      const bodyLength = lengthsById.get(m.id);
+      if (bodyLength === undefined) return [];
+      return [{
+        filepath: m.filepath,
+        displayPath: m.displayPath,
+        bodyLength,
+      }];
+    });
+  })();
 }
 
 // =============================================================================
@@ -3776,7 +4025,7 @@ export function renameCollection(db: Database, oldName: string, newName: string)
       }
       const updated = db.prepare(`UPDATE documents SET collection = ? WHERE collection = ?`).run(newName, oldName);
       if (updated.changes > 0) {
-        // The documents_au trigger writes raw un-normalized FTS rows; rebuild active docs to preserve CJK indexing.
+        // Rewrite active CJK-normalized FTS rows with the new collection prefix.
         const activeIds = db.prepare(`SELECT id FROM documents WHERE collection = ? AND active = 1`)
           .all<{ id: number }>(newName);
         for (const { id } of activeIds) {
@@ -3901,7 +4150,7 @@ export function getTopLevelPathsWithoutContext(db: Database, collectionName: str
 // =============================================================================
 
 export function sanitizeFTS5Term(term: string): string {
-  return term.replace(/[^\p{L}\p{N}'_]/gu, '').toLowerCase();
+  return term.replace(/[^\p{L}\p{M}\p{N}'_]/gu, '').toLowerCase();
 }
 
 /**
@@ -4047,9 +4296,18 @@ function buildFTS5Query(query: string): string | null {
           }
         }
       } else {
-        const sanitized = sanitizeFTS5Term(term);
-        if (sanitized) {
-          const ftsTerm = `"${sanitized}"*`;  // Prefix match
+        const parts = splitPunctuatedTerm(term);
+        if (parts.length >= 2) {
+          // Internal punctuation separators (/, :, @, etc.) split into an FTS5 phrase
+          // matching how porter unicode61 tokenizes paths, URIs, and email addresses (#9).
+          const ftsPhrase = `"${parts.join(' ')}"`;
+          if (negated) {
+            negative.push(ftsPhrase);
+          } else {
+            positive.push(ftsPhrase);
+          }
+        } else if (parts.length === 1) {
+          const ftsTerm = `"${parts[0]}"*`;  // Prefix match
           if (negated) {
             negative.push(ftsTerm);
           } else {
@@ -4103,9 +4361,6 @@ export function validateLexQuery(query: string): string | null {
 /** One collection, several (OR), or all (undefined). */
 type CollectionScope = string | readonly string[] | undefined;
 
-/** An omitted collection is unrestricted; an empty array permits no paths. */
-export type AllowedDocumentPaths = Readonly<Record<string, readonly string[]>>;
-
 function scopedCollectionNames(scope: CollectionScope): string[] | undefined {
   if (scope == null) return undefined;
   const names = (typeof scope === "string" ? [scope] : Array.from(scope))
@@ -4142,12 +4397,13 @@ const COLLECTION_FILTER = "AND d.collection IN (SELECT value FROM json_each(?))"
 
 /** Rank an FTS5 expression in scope, then hydrate only the winning rowids. */
 export function searchRankedFTS(db: Database, expression: string, limit: number,
-  collections: readonly string[] | undefined, allowedPaths?: AllowedDocumentPaths, marker?: string,
+  collections: readonly string[] | undefined, allowedPaths?: AllowedPathScopeInput, marker?: string,
   orderByCollectionScope = false) {
   const explicitScope = collections !== undefined;
   const effectiveCollections = resolveRetrievalCollections(db, collections);
   if (effectiveCollections?.length === 0 || limit === 0) return [];
-  const scope = materializeAllowedPaths(db, allowedPaths);
+  const acquiredScope = acquireAllowedPathScope(db, allowedPaths, effectiveCollections);
+  const scope = acquiredScope.scope;
   const ordered = orderByCollectionScope && explicitScope && effectiveCollections !== undefined && effectiveCollections.length > 1;
   const highlight = marker !== undefined;
   try {
@@ -4190,12 +4446,12 @@ export function searchRankedFTS(db: Database, expression: string, limit: number,
       });
     })();
   } finally {
-    scope?.close();
+    acquiredScope.release();
   }
 }
 
 export function searchFTS(db: Database, query: string, limit: number = 20,
-  collectionName?: string | readonly string[], allowedPaths?: AllowedDocumentPaths): SearchResult[] {
+  collectionName?: string | readonly string[], allowedPaths?: AllowedPathScopeInput): SearchResult[] {
   const ftsQuery = buildFTS5Query(query);
   if (!ftsQuery) return [];
   const rows = searchRankedFTS(db, ftsQuery, limit, scopedCollectionNames(collectionName), allowedPaths, undefined, true);
@@ -4228,63 +4484,6 @@ export function searchFTS(db: Database, query: string, limit: number = 20,
   });
 }
 
-let allowedPathScopeSequence = 0;
-
-type AllowedPathScope = {
-  id: number;
-  filterSql: string;
-  close: () => void;
-};
-
-function materializeAllowedPaths(
-  db: Database,
-  allowedPaths: AllowedDocumentPaths | undefined,
-): AllowedPathScope | undefined {
-  if (allowedPaths === undefined) return undefined;
-  const entries = Object.entries(allowedPaths);
-  if (entries.length === 0) return undefined;
-  for (const [collection, paths] of entries) {
-    if (!Array.isArray(paths)) throw new TypeError(`allowedPaths[${JSON.stringify(collection)}] must be an array`);
-  }
-  const id = ++allowedPathScopeSequence;
-  db.exec(`CREATE TEMP TABLE IF NOT EXISTS qmd_allowed_paths (
-    scope_id INTEGER NOT NULL,
-    collection TEXT NOT NULL,
-    path TEXT NOT NULL,
-    PRIMARY KEY (scope_id, collection, path)
-  )`);
-  const insert = db.prepare("INSERT OR IGNORE INTO temp.qmd_allowed_paths (scope_id, collection, path) VALUES (?, ?, ?)");
-  db.transaction(() => {
-    for (const [collection, paths] of entries) {
-      // Reserve the empty key for the collection marker, including for an empty allowlist.
-      insert.run(id, collection, "");
-      for (const path of paths) insert.run(id, collection, "/" + path);
-    }
-  })();
-  return {
-    id,
-    filterSql: `AND NOT EXISTS (
-      SELECT 1 FROM temp.qmd_allowed_paths AS restricted
-      WHERE restricted.scope_id = ?
-        AND restricted.collection = d.collection
-        AND restricted.path = ''
-        AND NOT EXISTS (
-          SELECT 1 FROM temp.qmd_allowed_paths AS allowed
-          WHERE allowed.scope_id = restricted.scope_id
-            AND allowed.collection = d.collection
-            AND allowed.path = '/' || d.path
-        )
-    )`,
-    close: () => {
-      try {
-        db.prepare("DELETE FROM temp.qmd_allowed_paths WHERE scope_id = ?").run(id);
-      } catch {
-        // Cleanup must not mask the search result or error. Scope IDs are never reused.
-      }
-    },
-  };
-}
-
 // =============================================================================
 // Vector Search
 // =============================================================================
@@ -4310,7 +4509,7 @@ function knnVecScan(
   model: string,
   fingerprint: string,
   collectionJson: string | undefined,
-  scope: AllowedPathScope | undefined,
+  scope: CompiledAllowedPathScope | undefined,
 ): VecMatch[] {
   const vecK = Math.max(1, Math.min(SQLITE_VEC_MAX_K, k));
   return db.prepare(`
@@ -4348,25 +4547,84 @@ function knnVecScanUnfiltered(db: Database, embedding: readonly number[], k: num
 }
 
 /**
- * Whether unfiltered KNN is likely to hydrate densely: at least half of all
- * vectors carry the current model/fingerprint, and the scope (if any) holds at
- * least half of all active documents. Both counts read indexes only, so this
- * stays far cheaper than one brute-force KNN pass.
+ * Exact cosine fallback when sqlite-vec's 4,096 KNN ceiling is saturated by
+ * heavily chunked documents before `limit` distinct documents are reached (A6).
  */
-function unfilteredKnnLikelyDense(db: Database, model: string, fingerprint: string,
-  collectionJson: string | undefined): boolean {
-  const vectors = db.prepare(`
+function exactCosineFallbackScan(
+  db: Database,
+  embedding: readonly number[],
+  model: string,
+  fingerprint: string,
+  collectionJson: string | undefined,
+  scope: CompiledAllowedPathScope | undefined,
+  limit: number,
+): VecMatch[] {
+  const rows = db.prepare(`
     SELECT
-      (SELECT count(*) FROM content_vectors) AS total,
-      (SELECT count(*) FROM content_vectors WHERE model = ? AND embed_fingerprint = ?) AS current
-  `).get<{ total: number; current: number }>(model, fingerprint)!;
-  if (vectors.current * 2 < vectors.total) return false;
-  if (collectionJson === undefined) return true;
-  const documents = db.prepare(`
-    SELECT count(*) AS total, coalesce(sum(collection IN (SELECT value FROM json_each(?))), 0) AS scoped
-    FROM documents WHERE active = 1
-  `).get<{ total: number; scoped: number }>(collectionJson)!;
-  return documents.scoped * 2 >= documents.total;
+      cv.hash,
+      cv.seq,
+      MIN(vec_distance_cosine(v.embedding, ?)) AS distance
+    FROM content_vectors cv
+    JOIN vectors_vec v ON v.hash_seq = cv.hash || '_' || cv.seq
+    WHERE cv.model = ?
+      AND cv.embed_fingerprint = ?
+      AND EXISTS (
+        SELECT 1 FROM documents d
+        WHERE d.hash = cv.hash
+          AND d.active = 1
+          ${collectionJson ? COLLECTION_FILTER : ""}
+          ${scope?.filterSql ?? ""}
+      )
+    GROUP BY cv.hash
+    ORDER BY distance ASC, cv.hash ASC
+    LIMIT ?
+  `).all(
+    new Float32Array(embedding),
+    model,
+    fingerprint,
+    ...(collectionJson ? [collectionJson] : []),
+    ...(scope ? [scope.id] : []),
+    limit,
+  ) as Array<{ hash: string; seq: number; distance: number }>;
+  return rows.map(row => ({ hash_seq: `${row.hash}_${row.seq}`, distance: row.distance }));
+}
+
+function buildRawAllowedPathIndex(
+  db: Database,
+  allowedPaths: AllowedDocumentPaths,
+  names: readonly string[] | undefined,
+): { sets: Map<string, Set<string>>; stats: AllowedPathScopeStats } | undefined {
+  const entries = Object.entries(allowedPaths);
+  if (entries.length === 0) return undefined;
+  const sets = new Map<string, Set<string>>();
+  for (const [collection, paths] of entries) {
+    if (!Array.isArray(paths)) {
+      throw new TypeError(`allowedPaths[${JSON.stringify(collection)}] must be an array`);
+    }
+    sets.set(collection, new Set(paths));
+  }
+  const candidateCollections = names !== undefined
+    ? Array.from(new Set(names))
+    : (db.prepare("SELECT DISTINCT collection FROM documents WHERE active = 1 ORDER BY collection")
+        .all<{ collection: string }>()
+        .map(row => row.collection));
+  const candidateSet = names !== undefined ? new Set(candidateCollections) : undefined;
+  const unrestrictedCollections = candidateCollections.filter(c => !sets.has(c));
+  let totalPaths = 0;
+  for (const [collection, pathSet] of sets) {
+    if (candidateSet === undefined || candidateSet.has(collection)) {
+      totalPaths += pathSet.size;
+    }
+  }
+  return {
+    sets,
+    stats: {
+      tableName: "",
+      totalPaths,
+      unrestrictedCollections,
+      restrictedCollections: Array.from(sets.keys()),
+    },
+  };
 }
 
 export interface VectorScanOptions {
@@ -4374,7 +4632,7 @@ export interface VectorScanOptions {
   model: string;
   limit?: number;
   collections?: string | readonly string[];
-  allowedPaths?: AllowedDocumentPaths;
+  allowedPaths?: AllowedPathScopeInput;
   trace?: VectorSearchTrace;
 }
 
@@ -4440,7 +4698,7 @@ export async function searchVec(
   precomputedEmbedding?: number[],
   llm?: LlamaCpp,
   trace?: VectorSearchTrace,
-  allowedPaths?: AllowedDocumentPaths,
+  allowedPaths?: AllowedPathScopeInput,
   onEmbedError?: (error: EmbedError) => void,
 ): Promise<SearchResult[]> {
   const scope = vectorScanScope(db, limit, collectionName, trace);
@@ -4477,23 +4735,200 @@ export async function searchVec(
     () => db.transaction(() => scanVectorMatches(db, embedding, model, scope, trace, allowedPaths))());
 }
 
+type HydratedVectorDocRow = {
+  hash_seq: string;
+  hash: string;
+  seq: number;
+  pos: number;
+  chunk_len: number;
+  embed_fingerprint: string;
+  collection: string;
+  path: string;
+  filepath: string;
+  display_path: string;
+  title: string;
+  modified_at: string;
+};
+
 function scanVectorMatches(db: Database, embedding: readonly number[], model: string,
   { names, requestedLimit }: { names?: string[]; requestedLimit: number },
-  trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths): SearchResult[] {
+  trace?: VectorSearchTrace, allowedPaths?: AllowedPathScopeInput): SearchResult[] {
   const collectionJson = names ? JSON.stringify(names) : undefined;
   const fingerprint = getEmbeddingFingerprint(model, getEmbeddingChunkStrategy(db));
-  const allowedPathScope = materializeAllowedPaths(db, allowedPaths);
+
+  // If caller already compiled a shared CompiledAllowedPathScope (e.g. hybrid query),
+  // borrow it directly. For raw AllowedDocumentPaths, build a lightweight in-memory
+  // Set index first and only materialize temp.qmd_allowed_paths when scoped KNN or
+  // exact fallback actually needs SQL-side filtering (B4 / U4).
+  let acquiredScope = allowedPaths instanceof CompiledAllowedPathScope
+    ? acquireAllowedPathScope(db, allowedPaths, names)
+    : undefined;
+  const rawAllowedIndex = allowedPaths !== undefined && !(allowedPaths instanceof CompiledAllowedPathScope)
+    ? buildRawAllowedPathIndex(db, allowedPaths, names)
+    : undefined;
+
+  const ensureCompiledScope = (): CompiledAllowedPathScope | undefined => {
+    if (acquiredScope) return acquiredScope.scope;
+    if (!rawAllowedIndex) return undefined;
+    acquiredScope = acquireAllowedPathScope(db, allowedPaths, names);
+    return acquiredScope.scope;
+  };
+
   let candidateK = Math.min(SQLITE_VEC_MAX_K, Math.max(20, requestedLimit * 4));
   let attempt = 1;
-  // Scoped KNN pays off when most vectors are stale or out of scope; hydration filters either way.
-  let scopedKnn = allowedPathScope !== undefined
-    || !unfilteredKnnLikelyDense(db, model, fingerprint, collectionJson);
+
+  // Estimate effective scope density (model/fingerprint freshness * collection & allowlist density).
+  // Dense allowlists (>= retrieval.denseScopeThreshold, default 0.35) take the fast unfiltered KNN
+  // + scoped hydration post-filter path instead of scanning a giant IN subquery.
+  const vectors = db.prepare(`
+    SELECT
+      (SELECT count(*) FROM content_vectors) AS total,
+      (SELECT count(*) FROM content_vectors WHERE model = ? AND embed_fingerprint = ?) AS current
+  `).get<{ total: number; current: number }>(model, fingerprint)!;
+  const freshRatio = vectors.total > 0 ? vectors.current / vectors.total : 0;
+  const scopeStats: AllowedPathScopeStats | undefined = acquiredScope?.scope ?? rawAllowedIndex?.stats;
+  const scopeDensity = estimateScopeDensity(db, {
+    totalActiveVectors: vectors.current,
+    collectionNames: names,
+    allowedPathScope: scopeStats,
+  });
+  let scopedKnn = !shouldUseUnfilteredKnn(freshRatio * scopeDensity);
+
+  const collectionPriority = new Map(names?.map((name, index) => [name, index]));
+  const pathOrder = (a: HydratedVectorDocRow, b: HydratedVectorDocRow): number => {
+    const priorityA = collectionPriority.get(a.collection) ?? Number.MAX_SAFE_INTEGER;
+    const priorityB = collectionPriority.get(b.collection) ?? Number.MAX_SAFE_INTEGER;
+    return priorityA - priorityB || a.filepath.localeCompare(b.filepath);
+  };
+
+  const hydrateMatches = (
+    matches: readonly VecMatch[],
+    sqlScope: CompiledAllowedPathScope | undefined,
+  ): HydratedVectorDocRow[] => {
+    const keys = JSON.stringify(matches.map(({ hash_seq }) => {
+      const separator = hash_seq.lastIndexOf("_");
+      return [hash_seq.slice(0, separator), Number(hash_seq.slice(separator + 1))];
+    }));
+    const rawRows = db.prepare(`
+      SELECT
+        cv.hash || '_' || cv.seq AS hash_seq,
+        cv.hash,
+        cv.seq,
+        cv.pos,
+        cv.chunk_len,
+        cv.embed_fingerprint,
+        d.collection,
+        d.path,
+        'qmd://' || d.collection || '/' || d.path AS filepath,
+        d.collection || '/' || d.path AS display_path,
+        d.title,
+        d.modified_at
+      FROM json_each(?) AS k
+      CROSS JOIN content_vectors cv ON cv.hash = json_extract(k.value, '$[0]')
+        AND cv.seq = json_extract(k.value, '$[1]')
+      CROSS JOIN documents d ON d.hash = cv.hash
+      WHERE d.active = 1
+        AND cv.model = ?
+        AND cv.embed_fingerprint = ?
+        ${collectionJson ? COLLECTION_FILTER : ""}
+        ${sqlScope?.filterSql ?? ""}
+    `).all(
+      keys,
+      model,
+      fingerprint,
+      ...(collectionJson ? [collectionJson] : []),
+      ...(sqlScope ? [sqlScope.id] : []),
+    ) as HydratedVectorDocRow[];
+    if (sqlScope || !rawAllowedIndex) return rawRows;
+    return rawRows.filter(row => {
+      const allowedSet = rawAllowedIndex.sets.get(row.collection);
+      return allowedSet === undefined || allowedSet.has(row.path);
+    });
+  };
+
+  const buildByHash = (matches: readonly VecMatch[], docRows: readonly HydratedVectorDocRow[]) => {
+    const distanceMap = new Map(matches.map(result => [result.hash_seq, result.distance]));
+    const byHash = new Map<string, {
+      bestChunk: HydratedVectorDocRow;
+      bestDist: number;
+      paths: Map<string, HydratedVectorDocRow>;
+    }>();
+    for (const row of docRows) {
+      const distance = distanceMap.get(row.hash_seq);
+      if (distance === undefined) continue;
+      const existing = byHash.get(row.hash);
+      if (!existing) {
+        byHash.set(row.hash, {
+          bestChunk: row,
+          bestDist: distance,
+          paths: new Map([[row.filepath, row]]),
+        });
+        continue;
+      }
+      existing.paths.set(row.filepath, row);
+      if (
+        distance < existing.bestDist
+        || (distance === existing.bestDist && (pathOrder(row, existing.bestChunk) || row.seq - existing.bestChunk.seq) < 0)
+      ) {
+        existing.bestChunk = row;
+        existing.bestDist = distance;
+      }
+    }
+    return byHash;
+  };
+
+  const finalizeWinners = (
+    byHash: Map<string, { bestChunk: HydratedVectorDocRow; bestDist: number; paths: Map<string, HydratedVectorDocRow> }>,
+  ): SearchResult[] => {
+    const winners = Array.from(byHash.values())
+      .sort((a, b) => a.bestDist - b.bestDist || a.bestChunk.hash.localeCompare(b.bestChunk.hash))
+      .slice(0, requestedLimit);
+    if (winners.length === 0) return [];
+    const bodies = new Map(db.prepare(`SELECT hash, doc FROM content WHERE hash IN (SELECT value FROM json_each(?))`)
+      .all<{ hash: string; doc: string }>(JSON.stringify(winners.map(winner => winner.bestChunk.hash)))
+      .map(row => [row.hash, row.doc]));
+    return winners.flatMap(({ bestChunk, bestDist, paths }) => {
+      const body = bodies.get(bestChunk.hash);
+      if (body === undefined) return [];
+      const orderedPaths = Array.from(paths.values()).sort(pathOrder);
+      const primary = orderedPaths[0] ?? bestChunk;
+      const aliases = orderedPaths.slice(1).map(row => ({
+        filepath: row.filepath,
+        displayPath: row.display_path,
+        title: row.title,
+        collectionName: row.collection,
+      }));
+      return [{
+        filepath: primary.filepath,
+        displayPath: primary.display_path,
+        title: primary.title,
+        hash: bestChunk.hash,
+        docid: getDocid(bestChunk.hash),
+        collectionName: primary.collection,
+        modifiedAt: primary.modified_at,
+        bodyLength: body.length,
+        body,
+        context: getContextForFile(db, primary.filepath),
+        score: 1 - bestDist,
+        source: "vec" as const,
+        chunkPos: bestChunk.pos,
+        chunkLen: bestChunk.chunk_len,
+        ref: {
+          collection: primary.collection, path: primary.path, docHash: bestChunk.hash,
+          chunkPos: bestChunk.pos, chunkLen: bestChunk.chunk_len,
+          seq: bestChunk.seq, embedFingerprint: bestChunk.embed_fingerprint,
+        },
+        ...(aliases.length > 0 ? { aliases } : {}),
+      } satisfies SearchResult];
+    });
+  };
 
   try {
     while (true) {
+      const activeScope = scopedKnn ? ensureCompiledScope() : acquiredScope?.scope;
       const vectorScanStart = performance.now();
       const vecResults = scopedKnn
-        ? knnVecScan(db, embedding, candidateK, model, fingerprint, collectionJson, allowedPathScope)
+        ? knnVecScan(db, embedding, candidateK, model, fingerprint, collectionJson, activeScope)
         : knnVecScanUnfiltered(db, embedding, candidateK);
       trace?.({
         stage: "vector_scan_knn",
@@ -4504,54 +4939,7 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
       if (vecResults.length === 0) return [];
 
       const hydrationStart = performance.now();
-      const distanceMap = new Map(vecResults.map(result => [result.hash_seq, result.distance]));
-      const keys = JSON.stringify(vecResults.map(({ hash_seq }) => {
-        const separator = hash_seq.lastIndexOf("_");
-        return [hash_seq.slice(0, separator), Number(hash_seq.slice(separator + 1))];
-      }));
-      const docRows = db.prepare(`
-        SELECT
-          cv.hash || '_' || cv.seq AS hash_seq,
-          cv.hash,
-          cv.seq,
-          cv.pos,
-          cv.chunk_len,
-          cv.embed_fingerprint,
-          d.collection,
-          d.path,
-          'qmd://' || d.collection || '/' || d.path AS filepath,
-          d.collection || '/' || d.path AS display_path,
-          d.title,
-          d.modified_at
-        FROM json_each(?) AS k
-        CROSS JOIN content_vectors cv ON cv.hash = json_extract(k.value, '$[0]')
-          AND cv.seq = json_extract(k.value, '$[1]')
-        CROSS JOIN documents d ON d.hash = cv.hash
-        WHERE d.active = 1
-          AND cv.model = ?
-          AND cv.embed_fingerprint = ?
-          ${collectionJson ? COLLECTION_FILTER : ""}
-          ${allowedPathScope?.filterSql ?? ""}
-      `).all(
-        keys,
-        model,
-        fingerprint,
-        ...(collectionJson ? [collectionJson] : []),
-        ...(allowedPathScope ? [allowedPathScope.id] : []),
-      ) as Array<{
-        hash_seq: string;
-        hash: string;
-        seq: number;
-        pos: number;
-        chunk_len: number;
-        embed_fingerprint: string;
-        collection: string;
-        path: string;
-        filepath: string;
-        display_path: string;
-        title: string;
-        modified_at: string;
-      }>;
+      const docRows = hydrateMatches(vecResults, activeScope);
       trace?.({
         stage: "hydration",
         durationMs: performance.now() - hydrationStart,
@@ -4560,85 +4948,43 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
       });
 
       const resultMappingStart = performance.now();
-      const collectionPriority = new Map(names?.map((name, index) => [name, index]));
-      const pathOrder = (a: typeof docRows[number], b: typeof docRows[number]): number => {
-        const priorityA = collectionPriority.get(a.collection) ?? Number.MAX_SAFE_INTEGER;
-        const priorityB = collectionPriority.get(b.collection) ?? Number.MAX_SAFE_INTEGER;
-        return priorityA - priorityB || a.filepath.localeCompare(b.filepath);
-      };
-      const byHash = new Map<string, {
-        bestChunk: typeof docRows[number];
-        bestDist: number;
-        paths: Map<string, typeof docRows[number]>;
-      }>();
+      const byHash = buildByHash(vecResults, docRows);
 
-      for (const row of docRows) {
-        const distance = distanceMap.get(row.hash_seq);
-        if (distance === undefined) continue;
-        const existing = byHash.get(row.hash);
-        if (!existing) {
-          byHash.set(row.hash, {
-            bestChunk: row,
-            bestDist: distance,
-            paths: new Map([[row.filepath, row]]),
-          });
-          continue;
-        }
-        existing.paths.set(row.filepath, row);
-        if (
-          distance < existing.bestDist
-          || (distance === existing.bestDist && (pathOrder(row, existing.bestChunk) || row.seq - existing.bestChunk.seq) < 0)
-        ) {
-          existing.bestChunk = row;
-          existing.bestDist = distance;
-        }
+      // Exact cosine fallback (A6): if scoped KNN saturated sqlite-vec's 4,096 ceiling
+      // before finding `requestedLimit` distinct documents (e.g. one huge document dominates
+      // nearest chunks), run exact cosine distance over eligible vectors deduplicated per hash.
+      if (
+        candidateK === SQLITE_VEC_MAX_K
+        && scopedKnn
+        && vecResults.length >= candidateK
+        && byHash.size < requestedLimit
+      ) {
+        const fallbackScope = ensureCompiledScope();
+        const fallbackMatches = exactCosineFallbackScan(
+          db,
+          embedding,
+          model,
+          fingerprint,
+          collectionJson,
+          fallbackScope,
+          requestedLimit,
+        );
+        const fallbackRows = fallbackMatches.length > 0
+          ? hydrateMatches(fallbackMatches, fallbackScope)
+          : [];
+        const fallbackResults = finalizeWinners(buildByHash(fallbackMatches, fallbackRows));
+        trace?.({
+          stage: "result_mapping",
+          durationMs: performance.now() - resultMappingStart,
+          attempt,
+          candidateK,
+        });
+        return fallbackResults;
       }
 
       const done = byHash.size >= requestedLimit || vecResults.length < candidateK
         || (candidateK === SQLITE_VEC_MAX_K && scopedKnn);
-      let results: SearchResult[] | undefined;
-      if (done) {
-        const winners = Array.from(byHash.values())
-          .sort((a, b) => a.bestDist - b.bestDist || a.bestChunk.hash.localeCompare(b.bestChunk.hash))
-          .slice(0, requestedLimit);
-        const bodies = new Map(db.prepare(`SELECT hash, doc FROM content WHERE hash IN (SELECT value FROM json_each(?))`)
-          .all<{ hash: string; doc: string }>(JSON.stringify(winners.map(winner => winner.bestChunk.hash)))
-          .map(row => [row.hash, row.doc]));
-        results = winners.flatMap(({ bestChunk, bestDist, paths }) => {
-          const body = bodies.get(bestChunk.hash);
-          if (body === undefined) return [];
-          const orderedPaths = Array.from(paths.values()).sort(pathOrder);
-          const primary = orderedPaths[0] ?? bestChunk;
-          const aliases = orderedPaths.slice(1).map(row => ({
-            filepath: row.filepath,
-            displayPath: row.display_path,
-            title: row.title,
-            collectionName: row.collection,
-          }));
-          return [{
-            filepath: primary.filepath,
-            displayPath: primary.display_path,
-            title: primary.title,
-            hash: bestChunk.hash,
-            docid: getDocid(bestChunk.hash),
-            collectionName: primary.collection,
-            modifiedAt: primary.modified_at,
-            bodyLength: body.length,
-            body,
-            context: getContextForFile(db, primary.filepath),
-            score: 1 - bestDist,
-            source: "vec" as const,
-            chunkPos: bestChunk.pos,
-            chunkLen: bestChunk.chunk_len,
-            ref: {
-              collection: primary.collection, path: primary.path, docHash: bestChunk.hash,
-              chunkPos: bestChunk.pos, chunkLen: bestChunk.chunk_len,
-              seq: bestChunk.seq, embedFingerprint: bestChunk.embed_fingerprint,
-            },
-            ...(aliases.length > 0 ? { aliases } : {}),
-          } satisfies SearchResult];
-        });
-      }
+      const results = done ? finalizeWinners(byHash) : undefined;
       trace?.({
         stage: "result_mapping",
         durationMs: performance.now() - resultMappingStart,
@@ -4659,7 +5005,7 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
       attempt++;
     }
   } finally {
-    allowedPathScope?.close();
+    acquiredScope?.release();
   }
 }
 
@@ -5491,12 +5837,13 @@ type CommaListRow = {
 };
 
 function commaListSelect(db: Database, whereSql: string, params: string[]): CommaListRow[] {
+  const byteLenSql = contentByteLengthExpr(db, "content");
   return db.prepare(`
     SELECT
       d.collection,
       d.path,
       'qmd://' || d.collection || '/' || d.path as virtual_path,
-      LENGTH(content.doc) as body_length
+      ${byteLenSql} as body_length
     FROM documents d
     JOIN content ON content.hash = d.hash
     WHERE d.active = 1 AND (${whereSql})
@@ -5600,99 +5947,134 @@ export function findDocuments(
   pattern: string,
   options: { includeBody?: boolean; maxBytes?: number } = {}
 ): { docs: MultiGetResult[]; errors: string[] } {
-  const isCommaSeparated = pattern.includes(',') && !pattern.includes('*') && !pattern.includes('?') && !pattern.includes('{');
-  const isSingleDocid = isDocid(pattern);
-  const errors: string[] = [];
-  const maxBytes = options.maxBytes ?? DEFAULT_MULTI_GET_MAX_BYTES;
+  // Run path matching, byte_length pre-hydration filtering, and approved body fetches
+  // inside a single read snapshot so concurrent edits or renames stay consistent (Astra #4).
+  return db.transaction(() => {
+    const isCommaSeparated = pattern.includes(',') && !pattern.includes('*') && !pattern.includes('?') && !pattern.includes('{');
+    const isSingleDocid = isDocid(pattern);
+    const errors: string[] = [];
+    const maxBytes = options.maxBytes ?? DEFAULT_MULTI_GET_MAX_BYTES;
 
-  const bodyCol = options.includeBody ? `, content.doc as body` : ``;
-  const selectCols = `
-    'qmd://' || d.collection || '/' || d.path as virtual_path,
-    d.collection || '/' || d.path as display_path,
-    d.title,
-    d.hash,
-    d.collection,
-    d.modified_at,
-    LENGTH(content.doc) as body_length
-    ${bodyCol}
-  `;
+    // Phase 1 (P6 / A4 / B11): fetch metadata + exact UTF-8 byte_length WITHOUT hydrating content.doc.
+    const byteLenSql = contentByteLengthExpr(db, "content");
+    const selectMetaCols = `
+      d.id,
+      'qmd://' || d.collection || '/' || d.path as virtual_path,
+      d.collection || '/' || d.path as display_path,
+      d.title,
+      d.hash,
+      d.collection,
+      d.modified_at,
+      ${byteLenSql} as body_length
+    `;
 
-  let fileRows: DbDocRow[];
+    type MetaDocRow = Omit<DbDocRow, "body"> & { id: number };
+    let fileRows: MetaDocRow[];
 
-  if (isCommaSeparated || isSingleDocid) {
-    const names = isCommaSeparated
-      ? pattern.split(',').map(s => s.trim()).filter(Boolean)
-      : [pattern.trim()].filter(Boolean);
-    fileRows = [];
-    for (const name of names) {
-      const resolved = resolveCommaListName(db, name);
-      if (!resolved.ok) {
-        errors.push(resolved.error);
+    if (isCommaSeparated || isSingleDocid) {
+      const names = isCommaSeparated
+        ? pattern.split(',').map(s => s.trim()).filter(Boolean)
+        : [pattern.trim()].filter(Boolean);
+      fileRows = [];
+      for (const name of names) {
+        const resolved = resolveCommaListName(db, name);
+        if (!resolved.ok) {
+          errors.push(resolved.error);
+          continue;
+        }
+        const doc = db.prepare(`
+          SELECT ${selectMetaCols}
+          FROM documents d
+          JOIN content ON content.hash = d.hash
+          WHERE d.collection = ? AND d.path = ? AND d.active = 1
+        `).get(resolved.match.collection, resolved.match.path) as MetaDocRow | null;
+        if (doc) {
+          fileRows.push(doc);
+        } else {
+          errors.push(`File not found: ${name}`);
+        }
+      }
+    } else {
+      // Glob pattern match against paths first, then batch-fetch metadata by document ID.
+      const matched = matchDocumentIdsByGlob(db, pattern);
+      if (matched.length === 0) {
+        errors.push(`No files matched pattern: ${pattern}`);
+        return { docs: [], errors };
+      }
+      const byId = new Map<number, MetaDocRow>();
+      for (let i = 0; i < matched.length; i += MULTI_GET_ID_BATCH_SIZE) {
+        const batch = matched.slice(i, i + MULTI_GET_ID_BATCH_SIZE);
+        const placeholders = batch.map(() => '?').join(',');
+        const rows = db.prepare(`
+          SELECT ${selectMetaCols}
+          FROM documents d
+          JOIN content ON content.hash = d.hash
+          WHERE d.id IN (${placeholders}) AND d.active = 1
+        `).all(...batch.map(m => m.id)) as MetaDocRow[];
+        for (const row of rows) {
+          byId.set(row.id, row);
+        }
+      }
+      fileRows = matched.flatMap(m => {
+        const row = byId.get(m.id);
+        return row ? [row] : [];
+      });
+    }
+
+    // Phase 2: Hydrate content.doc ONLY for approved (non-skipped) rows in bounded batches.
+    const bodiesByHash = new Map<string, string>();
+    if (options.includeBody) {
+      const approvedHashes = Array.from(new Set(
+        fileRows.filter(row => row.body_length <= maxBytes).map(row => row.hash),
+      ));
+      for (let i = 0; i < approvedHashes.length; i += MULTI_GET_ID_BATCH_SIZE) {
+        const batch = approvedHashes.slice(i, i + MULTI_GET_ID_BATCH_SIZE);
+        const placeholders = batch.map(() => '?').join(',');
+        const rows = db.prepare(`
+          SELECT hash, doc FROM content WHERE hash IN (${placeholders})
+        `).all(...batch) as { hash: string; doc: string }[];
+        for (const row of rows) {
+          bodiesByHash.set(row.hash, row.doc);
+        }
+      }
+    }
+
+    const results: MultiGetResult[] = [];
+
+    for (const row of fileRows) {
+      // Get context using virtual path
+      const virtualPath = row.virtual_path || `qmd://${row.collection}/${row.display_path}`;
+      const context = getContextForFile(db, virtualPath);
+
+      if (row.body_length > maxBytes) {
+        results.push({
+          doc: { filepath: virtualPath, displayPath: row.display_path },
+          skipped: true,
+          skipReason: `File too large (${Math.round(row.body_length / 1024)}KB > ${Math.round(maxBytes / 1024)}KB)`,
+        });
         continue;
       }
-      const doc = db.prepare(`
-        SELECT ${selectCols}
-        FROM documents d
-        JOIN content ON content.hash = d.hash
-        WHERE d.collection = ? AND d.path = ? AND d.active = 1
-      `).get(resolved.match.collection, resolved.match.path) as DbDocRow | null;
-      if (doc) {
-        fileRows.push(doc);
-      } else {
-        errors.push(`File not found: ${name}`);
-      }
-    }
-  } else {
-    // Glob pattern match
-    const matched = matchFilesByGlob(db, pattern);
-    if (matched.length === 0) {
-      errors.push(`No files matched pattern: ${pattern}`);
-      return { docs: [], errors };
-    }
-    const virtualPaths = matched.map(m => m.filepath);
-    const placeholders = virtualPaths.map(() => '?').join(',');
-    fileRows = db.prepare(`
-      SELECT ${selectCols}
-      FROM documents d
-      JOIN content ON content.hash = d.hash
-      WHERE 'qmd://' || d.collection || '/' || d.path IN (${placeholders}) AND d.active = 1
-    `).all(...virtualPaths) as DbDocRow[];
-  }
 
-  const results: MultiGetResult[] = [];
-
-  for (const row of fileRows) {
-    // Get context using virtual path
-    const virtualPath = row.virtual_path || `qmd://${row.collection}/${row.display_path}`;
-    const context = getContextForFile(db, virtualPath);
-
-    if (row.body_length > maxBytes) {
+      const body = options.includeBody ? bodiesByHash.get(row.hash) : undefined;
       results.push({
-        doc: { filepath: virtualPath, displayPath: row.display_path },
-        skipped: true,
-        skipReason: `File too large (${Math.round(row.body_length / 1024)}KB > ${Math.round(maxBytes / 1024)}KB)`,
+        doc: {
+          filepath: virtualPath,
+          displayPath: row.display_path,
+          title: row.title || row.display_path.split('/').pop() || row.display_path,
+          context,
+          hash: row.hash,
+          docid: getDocid(row.hash),
+          collectionName: row.collection,
+          modifiedAt: row.modified_at,
+          bodyLength: row.body_length,
+          ...(options.includeBody && body !== undefined && { body }),
+        },
+        skipped: false,
       });
-      continue;
     }
 
-    results.push({
-      doc: {
-        filepath: virtualPath,
-        displayPath: row.display_path,
-        title: row.title || row.display_path.split('/').pop() || row.display_path,
-        context,
-        hash: row.hash,
-        docid: getDocid(row.hash),
-        collectionName: row.collection,
-        modifiedAt: row.modified_at,
-        bodyLength: row.body_length,
-        ...(options.includeBody && row.body !== undefined && { body: row.body }),
-      },
-      skipped: false,
-    });
-  }
-
-  return { docs: results, errors };
+    return { docs: results, errors };
+  })();
 }
 
 // =============================================================================
@@ -6025,31 +6407,40 @@ export async function vectorSearchQuery(
   const vecExpanded = allExpanded.filter(q => q.type !== 'lex');
   options?.hooks?.onExpand?.(query, vecExpanded, Date.now() - expandStart);
 
-  // Run original + vec/hyde expanded through vector, sequentially — concurrent embed() hangs
+  // Run original + vec/hyde expanded through vector, sequentially — concurrent embed() hangs.
+  // Compile allowedPaths once across all expanded query variants when multiple queries run.
   const embedModel = getLlm(store).embedModelName;
   const queryTexts = [query, ...vecExpanded.map(q => q.query)];
   const allResults = new Map<string, VectorSearchResult>();
-  for (const q of queryTexts) {
-    const vecResults = await store.searchVec(q, embedModel, limit, collection, undefined, undefined, options?.trace, allowedPaths);
-    for (const r of vecResults) {
-      const existing = allResults.get(r.filepath);
-      if (!existing || r.score > existing.score) {
-        allResults.set(r.filepath, {
-          file: r.filepath,
-          displayPath: r.displayPath,
-          title: r.title,
-          body: r.body || "",
-          score: r.score,
-          context: store.getContextForFile(r.filepath),
-          docid: r.docid,
-          ...(r.modifiedAt ? { modifiedAt: r.modifiedAt } : {}),
-          bestChunk: r.body?.slice(r.chunkPos ?? 0, (r.chunkPos ?? 0) + (r.chunkLen ?? 0)) ?? "",
-          chunkPos: r.chunkPos ?? 0,
-          chunkLen: r.chunkLen ?? 0,
-          ref: r.ref,
-        });
+  const sharedScope = queryTexts.length > 1
+    ? acquireAllowedPathScope(store.db, allowedPaths, effectiveCollections)
+    : undefined;
+  const effectiveAllowedPaths = sharedScope?.scope ?? allowedPaths;
+  try {
+    for (const q of queryTexts) {
+      const vecResults = await store.searchVec(q, embedModel, limit, collection, undefined, undefined, options?.trace, effectiveAllowedPaths);
+      for (const r of vecResults) {
+        const existing = allResults.get(r.filepath);
+        if (!existing || r.score > existing.score) {
+          allResults.set(r.filepath, {
+            file: r.filepath,
+            displayPath: r.displayPath,
+            title: r.title,
+            body: r.body || "",
+            score: r.score,
+            context: store.getContextForFile(r.filepath),
+            docid: r.docid,
+            ...(r.modifiedAt ? { modifiedAt: r.modifiedAt } : {}),
+            bestChunk: r.body?.slice(r.chunkPos ?? 0, (r.chunkPos ?? 0) + (r.chunkLen ?? 0)) ?? "",
+            chunkPos: r.chunkPos ?? 0,
+            chunkLen: r.chunkLen ?? 0,
+            ref: r.ref,
+          });
+        }
       }
     }
+  } finally {
+    sharedScope?.release();
   }
 
   return Array.from(allResults.values())

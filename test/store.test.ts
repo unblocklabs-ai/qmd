@@ -4073,6 +4073,16 @@ describe("Vector Search collection filter", () => {
       body: smallBody,
       displayPath: "small.md",
     });
+    // Add out-of-scope documents so the 2-doc allowlist is sparse (2/8 = 25% < 35%)
+    // and exercises scoped KNN directly while verifying deferred hydration.
+    for (let i = 0; i < 6; i++) {
+      await insertTestDocument(store.db, collection, {
+        name: `other-${i}`,
+        hash: `other-doc-${i}`,
+        body: `Other ${i}`,
+        displayPath: `other-${i}.md`,
+      });
+    }
     const insertChunk = store.db.prepare(`
       INSERT INTO content_vectors
         (hash, seq, pos, chunk_len, model, embed_fingerprint, total_chunks, embedded_at)
@@ -4085,6 +4095,10 @@ describe("Vector Search collection filter", () => {
     }
     insertChunk.run("small-doc", 0, 0, model, fingerprint, 1, now);
     insertVector.run("small-doc_0", new Float32Array([0.8, 0.2, 0, 0, 0, 0, 0, 0]));
+    for (let i = 0; i < 6; i++) {
+      insertChunk.run(`other-doc-${i}`, 0, 0, model, fingerprint, 1, now);
+      insertVector.run(`other-doc-${i}_0`, new Float32Array([0.95, 0.05, 0, 0, 0, 0, 0, 0]));
+    }
 
     const origPrepare = store.db.prepare.bind(store.db);
     let hydratedBodyBytes = 0;
@@ -4317,9 +4331,11 @@ describe("Vector Search collection filter", () => {
 
     expect(results).toHaveLength(5);
     expect(results.every(result => result.displayPath.startsWith(`${collection}/allowed-`))).toBe(true);
-    expect(timings.filter(timing => timing.stage === "vector_scan_knn")).toEqual([
-      expect.objectContaining({ attempt: 1, candidateK: 20 }),
-    ]);
+    // 800/900 (89%) is dense, so attempt 1 probes unfiltered KNN at k=20; when all 20
+    // nearest chunks are blocked, adaptive fallback switches to scoped KNN at k=20 without doubling.
+    const knnTimings = timings.filter(timing => timing.stage === "vector_scan_knn");
+    expect(knnTimings.length).toBeLessThanOrEqual(2);
+    expect(knnTimings.every(timing => timing.candidateK === 20)).toBe(true);
     expect(store.db.prepare("SELECT count(*) AS count FROM temp.qmd_allowed_paths").get()).toEqual({ count: 0 });
 
     await cleanupTestDb(store);

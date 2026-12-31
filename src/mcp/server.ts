@@ -72,13 +72,64 @@ function getPackageVersion(): string {
 // MCP Server
 // =============================================================================
 
+type InstructionsCacheEntry = {
+  key: string;
+  instructions: string;
+};
+
+const instructionsCache = new WeakMap<QMDStore, InstructionsCacheEntry>();
+
+/**
+ * Compute an O(1) invalidation key for cached server instructions:
+ * - `store.dbPath` separates distinct databases
+ * - `PRAGMA data_version` detects any cross-process or other-connection commit
+ * - `total_changes()` detects any same-connection write (documents, collections, config, vectors)
+ * - `collection_generations` tracks explicit collection generation bumps
+ */
+function readInstructionsRevisionKey(store: QMDStore): string | null {
+  const db = store.internal?.db;
+  if (!db) return null;
+  try {
+    const dataVersionRow = db.prepare("PRAGMA data_version").get() as Record<string, number> | undefined;
+    const dataVersion = dataVersionRow ? Number(Object.values(dataVersionRow)[0] ?? 0) : 0;
+    const changesRow = db.prepare("SELECT total_changes() AS changes").get<{ changes: number }>();
+    const totalChanges = changesRow?.changes ?? 0;
+    let generationSignature = "0:0:0";
+    try {
+      const genRow = db.prepare(
+        "SELECT COUNT(*) AS count, COALESCE(MAX(generation), 0) AS max_gen, COALESCE(SUM(generation), 0) AS sum_gen FROM collection_generations",
+      ).get<{ count: number; max_gen: number; sum_gen: number }>();
+      if (genRow) {
+        generationSignature = `${genRow.count}:${genRow.max_gen}:${genRow.sum_gen}`;
+      }
+    } catch {
+      // Minimal or legacy DBs without collection_generations still invalidate on data_version + total_changes.
+    }
+    return `${store.dbPath}\0${dataVersion}\0${totalChanges}\0${generationSignature}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Build dynamic server instructions from actual index state.
  * Injected into the LLM's system prompt via MCP initialize (2025-era) and
  * server/discover (2026-07-28) — gives the LLM immediate context about what's
  * searchable without a tool call.
+ *
+ * Memoized per store on the cheap SQLite revision key above so stateless
+ * per-request `createMcpServer()` calls avoid whole-index `getStatus()`
+ * aggregations on unchanged DBs while invalidating immediately on any write.
  */
 async function buildInstructions(store: QMDStore): Promise<string> {
+  const revisionKey = readInstructionsRevisionKey(store);
+  if (revisionKey !== null) {
+    const cached = instructionsCache.get(store);
+    if (cached && cached.key === revisionKey) {
+      return cached.instructions;
+    }
+  }
+
   const status = await store.getStatus();
   const globalCtx = await store.getGlobalContext();
   const lines: string[] = [];
@@ -119,14 +170,18 @@ async function buildInstructions(store: QMDStore): Promise<string> {
   lines.push("  - Search through OpenClaw's `memory_search` tool; this server provides indexed document reads and status only.");
   lines.push("  - Results include a `context` field describing the content type.");
 
-  return lines.join("\n");
+  const instructions = lines.join("\n");
+  if (revisionKey !== null) {
+    instructionsCache.set(store, { key: revisionKey, instructions });
+  }
+  return instructions;
 }
 
 /**
  * Create an MCP server with all QMD tools, resources, and prompts registered.
  * Shared by both stdio and HTTP transports.
  */
-async function createMcpServer(store: QMDStore, inflight?: InflightGate): Promise<McpServer> {
+export async function createMcpServer(store: QMDStore, inflight?: InflightGate): Promise<McpServer> {
   // Wraps request handlers so a stdio EOF shutdown can wait for in-flight
   // work to settle before disposing the store/llm underneath it.
   const track = inflight?.track ?? (<T,>(fn: T): T => fn);

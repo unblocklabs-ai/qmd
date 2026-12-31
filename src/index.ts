@@ -92,6 +92,7 @@ import {
 import {
   LlamaCpp,
 } from "./llm.js";
+import type { ChangeDetectionMode } from "./settings.js";
 import { discoverCandidates, type CandidateDiscoveryOptions, type DiscoveryCandidate } from "./query.js";
 export { formatDocForEmbedding, formatQueryForEmbedding } from "./llm.js";
 export { QmdError, EmbedError, isEmbedError, type EmbedErrorCode } from "./errors.js";
@@ -252,6 +253,8 @@ export interface LexSearchOptions {
 export interface VectorSearchOptions {
   limit?: number;
   collection?: string | string[];
+  /** Restrict only the listed collections to exact relative document paths. */
+  allowedPaths?: AllowedDocumentPaths;
   /** Optional coarse wall-clock timings for the vector retrieval stages. */
   trace?: VectorSearchTrace;
 }
@@ -380,6 +383,8 @@ export interface QMDStore {
     collections?: string[];
     /** Files per batch before yielding to the event loop (default 8; 0 disables). */
     yieldEveryFiles?: number;
+    /** Change detection strategy ('stat' skips reading unchanged files; 'hash' always hashes). */
+    changeDetection?: ChangeDetectionMode;
     onProgress?: (info: UpdateProgress) => void;
   }): Promise<UpdateResult>;
 
@@ -546,7 +551,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
       });
     },
     searchLex: async (q, opts) => internal.searchFTS(q, opts?.limit, opts?.collection, opts?.allowedPaths),
-    searchVector: async (q, opts) => internal.searchVec(q, llm.embedModelName, opts?.limit, opts?.collection, undefined, undefined, opts?.trace),
+    searchVector: async (q, opts) => internal.searchVec(q, llm.embedModelName, opts?.limit, opts?.collection, undefined, undefined, opts?.trace, opts?.allowedPaths),
     embedQuery: (text, opts) => embedQueryForStore(internal, text, opts),
     vsearch: async (q, opts) => vectorSearchQuery(internal, q, opts),
     expandQuery: async (q) => internal.expandQuery(q),
@@ -614,12 +619,12 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
 
       let totalIndexed = 0, totalUpdated = 0, totalUnchanged = 0, totalRemoved = 0, totalSkipped = 0;
       const unavailable: SourceUnavailable[] = [];
-      let clearedCache = false;
 
       for (const col of filtered) {
         const result = await reindexCollection(internal, col.path, col.pattern || "**/*.md", col.name, {
           ignorePatterns: col.ignore,
           yieldEveryFiles: updateOpts?.yieldEveryFiles,
+          changeDetection: updateOpts?.changeDetection,
           onProgress: updateOpts?.onProgress
             ? (info) => updateOpts.onProgress!({ collection: col.name, ...info })
             : undefined,
@@ -629,18 +634,9 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
         totalUnchanged += result.unchanged;
         totalRemoved += result.removed;
         totalSkipped += result.skipped;
-        const wroteChanges = result.indexed + result.updated + result.removed > 0;
         if (result.unavailable?.length) {
           unavailable.push(...result.unavailable);
-          if (wroteChanges && !clearedCache) {
-            internal.clearCache();
-            clearedCache = true;
-          }
           continue;
-        }
-        if (!clearedCache) {
-          internal.clearCache();
-          clearedCache = true;
         }
       }
 

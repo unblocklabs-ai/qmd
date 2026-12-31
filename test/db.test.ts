@@ -3,7 +3,7 @@
  */
 
 import { describe, test, expect, afterEach } from "vitest";
-import { openDatabase } from "../src/db.js";
+import { openDatabase, openReadOnlyDatabase } from "../src/db.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,11 +16,23 @@ function readBusyTimeout(db: ReturnType<typeof openDatabase>): number {
   return typeof value === "number" ? value : Number(value);
 }
 
+function readSynchronous(db: ReturnType<typeof openDatabase>): number {
+  const row = db.prepare("PRAGMA synchronous").get() as Record<string, number>;
+  const value = Object.values(row)[0];
+  return typeof value === "number" ? value : Number(value);
+}
+
 describe("openDatabase", () => {
   const originalEnv = process.env.QMD_SQLITE_BUSY_TIMEOUT;
+  const originalBusyMsEnv = process.env.QMD_SQLITE_BUSY_TIMEOUT_MS;
+  const originalSyncEnv = process.env.QMD_SQLITE_SYNCHRONOUS;
   afterEach(() => {
     if (originalEnv === undefined) delete process.env.QMD_SQLITE_BUSY_TIMEOUT;
     else process.env.QMD_SQLITE_BUSY_TIMEOUT = originalEnv;
+    if (originalBusyMsEnv === undefined) delete process.env.QMD_SQLITE_BUSY_TIMEOUT_MS;
+    else process.env.QMD_SQLITE_BUSY_TIMEOUT_MS = originalBusyMsEnv;
+    if (originalSyncEnv === undefined) delete process.env.QMD_SQLITE_SYNCHRONOUS;
+    else process.env.QMD_SQLITE_SYNCHRONOUS = originalSyncEnv;
   });
 
   test("sets the default busy_timeout so concurrent writers wait for the lock", () => {
@@ -120,6 +132,46 @@ describe("openDatabase", () => {
       } finally {
         holder.close();
         waiter.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("sets PRAGMA synchronous to NORMAL (1) by default and respects QMD_SQLITE_SYNCHRONOUS=FULL (2)", async () => {
+    delete process.env.QMD_SQLITE_SYNCHRONOUS;
+    const dir = await mkdtemp(join(tmpdir(), "qmd-sync-"));
+    const dbPath = join(dir, "sync.sqlite");
+    try {
+      const defaultDb = openDatabase(dbPath);
+      try {
+        expect(readSynchronous(defaultDb)).toBe(1); // NORMAL
+      } finally {
+        defaultDb.close();
+      }
+
+      process.env.QMD_SQLITE_SYNCHRONOUS = "FULL";
+      const fullEnvDb = openDatabase(dbPath);
+      try {
+        expect(readSynchronous(fullEnvDb)).toBe(2); // FULL
+      } finally {
+        fullEnvDb.close();
+      }
+
+      const explicitOverrideDb = openDatabase(dbPath, { synchronous: "NORMAL" });
+      try {
+        expect(readSynchronous(explicitOverrideDb)).toBe(1); // explicit call option overrides env
+      } finally {
+        explicitOverrideDb.close();
+      }
+
+      // Read-only connections must not run PRAGMA synchronous (even when QMD_SQLITE_SYNCHRONOUS=OFF).
+      process.env.QMD_SQLITE_SYNCHRONOUS = "OFF";
+      const roDb = openReadOnlyDatabase(dbPath);
+      try {
+        expect(readSynchronous(roDb)).not.toBe(0);
+      } finally {
+        roDb.close();
       }
     } finally {
       await rm(dir, { recursive: true, force: true });

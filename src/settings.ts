@@ -9,6 +9,7 @@
  */
 
 export type SqliteSynchronousMode = "OFF" | "NORMAL" | "FULL" | "EXTRA";
+export type ChangeDetectionMode = "stat" | "hash";
 type EmbedParallelismSetting = "auto" | number;
 type LlamaGpuSetting = "auto" | "metal" | "vulkan" | "cuda" | false;
 
@@ -33,6 +34,9 @@ export interface SettingValues {
   "generate.expandContextSize": number;
   "sqlite.busyTimeoutMs": number;
   "sqlite.synchronous": SqliteSynchronousMode;
+  "retrieval.denseScopeThreshold": number;
+  "retrieval.suggestionBudget": number;
+  "indexing.changeDetection": ChangeDetectionMode;
   "query.overallTimeoutMs": number;
   "llm.disabled": boolean;
   "llm.gpu": LlamaGpuSetting;
@@ -75,6 +79,7 @@ interface SettingDefinition<K extends SettingKey> {
 const TRUTHY_BOOLS = new Set(["1", "true", "yes", "on"]);
 const FALSY_BOOLS = new Set(["0", "false", "no", "off", "none", "disable", "disabled", "skip"]);
 const SQLITE_SYNC_MODES = new Set<SqliteSynchronousMode>(["OFF", "NORMAL", "FULL", "EXTRA"]);
+const CHANGE_DETECTION_MODES = new Set<ChangeDetectionMode>(["stat", "hash"]);
 
 function readFirstEnv(env: NodeJS.ProcessEnv, names: readonly string[]): string | undefined {
   for (const name of names) {
@@ -120,6 +125,31 @@ function parseUnitFraction(env: NodeJS.ProcessEnv, names: readonly string[]): nu
   const parsed = parsePositiveFloat(env, names);
   if (parsed === undefined || parsed > 1) return undefined;
   return parsed;
+}
+
+function clampUnitInterval(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+function parseClampedUnitInterval(env: NodeJS.ProcessEnv, names: readonly string[]): number | undefined {
+  const raw = readFirstEnv(env, names);
+  if (raw === undefined) return undefined;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return undefined;
+  return clampUnitInterval(parsed);
+}
+
+function parseChangeDetectionMode(
+  env: NodeJS.ProcessEnv,
+  names: readonly string[],
+): ChangeDetectionMode | undefined {
+  const raw = readFirstEnv(env, names);
+  if (raw === undefined) return undefined;
+  const normalized = raw.toLowerCase();
+  if (CHANGE_DETECTION_MODES.has(normalized as ChangeDetectionMode)) {
+    return normalized as ChangeDetectionMode;
+  }
+  return undefined;
 }
 
 function parseBooleanFlag(env: NodeJS.ProcessEnv, names: readonly string[]): boolean | undefined {
@@ -198,6 +228,8 @@ export const DEFAULT_EMBED_CONTEXT_SIZE = 2048;
 export const DEFAULT_RERANK_CONTEXT_SIZE = 4096;
 export const DEFAULT_EXPAND_CONTEXT_SIZE = 2048;
 const DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 120_000;
+export const DEFAULT_DENSE_SCOPE_THRESHOLD = 0.35;
+export const DEFAULT_SUGGESTION_BUDGET = 10_000;
 const DEFAULT_QUERY_TIMEOUT_MS = 60_000;
 
 const SETTINGS_REGISTRY: { readonly [K in SettingKey]: SettingDefinition<K> } = {
@@ -342,9 +374,31 @@ const SETTINGS_REGISTRY: { readonly [K in SettingKey]: SettingDefinition<K> } = 
   "sqlite.synchronous": defineSetting({
     key: "sqlite.synchronous",
     envVar: "QMD_SQLITE_SYNCHRONOUS",
-    defaultValue: "FULL",
+    defaultValue: "NORMAL",
     description: "SQLite PRAGMA synchronous mode (OFF, NORMAL, FULL, EXTRA).",
     parseEnv: (env) => parseSqliteSynchronous(env, ["QMD_SQLITE_SYNCHRONOUS"]),
+  }),
+  "retrieval.denseScopeThreshold": defineSetting({
+    key: "retrieval.denseScopeThreshold",
+    envVar: "QMD_DENSE_SCOPE_THRESHOLD",
+    defaultValue: DEFAULT_DENSE_SCOPE_THRESHOLD,
+    description: "Eligible indexed doc fraction [0, 1] above which unfiltered KNN + post-filter beats scoped IN KNN.",
+    parseEnv: (env) => parseClampedUnitInterval(env, ["QMD_DENSE_SCOPE_THRESHOLD"]),
+  }),
+  "retrieval.suggestionBudget": defineSetting({
+    key: "retrieval.suggestionBudget",
+    envVar: "QMD_SUGGESTION_BUDGET",
+    defaultValue: DEFAULT_SUGGESTION_BUDGET,
+    zeroMeansUnlimited: true,
+    description: "Maximum candidate paths scanned for Levenshtein suggestions on missing get (0 = unlimited).",
+    parseEnv: (env) => parseNonNegativeInt(env, ["QMD_SUGGESTION_BUDGET"]),
+  }),
+  "indexing.changeDetection": defineSetting({
+    key: "indexing.changeDetection",
+    envVar: "QMD_CHANGE_DETECTION",
+    defaultValue: "stat",
+    description: "Filesystem change detection strategy during indexing ('stat' or 'hash').",
+    parseEnv: (env) => parseChangeDetectionMode(env, ["QMD_CHANGE_DETECTION"]),
   }),
   "query.overallTimeoutMs": defineSetting({
     key: "query.overallTimeoutMs",
@@ -546,6 +600,21 @@ export function resolveSqliteSynchronous(
   options: ResolveSettingOptions<SqliteSynchronousMode> = {},
 ): SqliteSynchronousMode {
   return resolveSetting("sqlite.synchronous", options);
+}
+
+export function resolveDenseScopeThreshold(options: ResolveSettingOptions<number> = {}): number {
+  const value = resolveSetting("retrieval.denseScopeThreshold", options);
+  return Number.isFinite(value) ? clampUnitInterval(value) : DEFAULT_DENSE_SCOPE_THRESHOLD;
+}
+
+export function resolveChangeDetection(
+  options: ResolveSettingOptions<ChangeDetectionMode> = {},
+): ChangeDetectionMode {
+  return resolveSetting("indexing.changeDetection", options);
+}
+
+export function resolveSuggestionBudget(options: ResolveSettingOptions<number> = {}): number {
+  return resolveSetting("retrieval.suggestionBudget", options);
 }
 
 export function resolveQueryTimeoutMs(options: ResolveSettingOptions<number> = {}): number {

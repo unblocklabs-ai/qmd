@@ -229,7 +229,7 @@ describe("CollectionReconciler root availability (#3, U2)", () => {
     }
   });
 
-  test("store.update preserves committed batch counts and invalidates cache when root disappears mid-scan", async () => {
+  test("store.update preserves committed batch counts and content-addressed cache when root disappears mid-scan", async () => {
     const base = await makeTempDir("mid-scan-disappear");
     const rootDir = join(base, "docs");
     const dbPath = join(base, "index.sqlite");
@@ -243,7 +243,7 @@ describe("CollectionReconciler root availability (#3, U2)", () => {
     });
 
     try {
-      store.internal.setCachedResult("mid-scan-cache", "stale");
+      store.internal.setCachedResult("mid-scan-cache", "cached-value");
       let removedRoot = false;
       const res = await store.update({
         yieldEveryFiles: 1,
@@ -261,8 +261,8 @@ describe("CollectionReconciler root availability (#3, U2)", () => {
       expect(res.unavailable).toEqual([
         expect.objectContaining({ collection: "docs", reason: "root_missing" }),
       ]);
-      // Because batch 1 committed a real write, the query cache must be invalidated.
-      expect(store.internal.getCachedResult("mid-scan-cache")).toBeNull();
+      // B9: llm_cache keys are content-addressed, so update() preserves cached entries.
+      expect(store.internal.getCachedResult("mid-scan-cache")).toBe("cached-value");
     } finally {
       await store.close();
     }

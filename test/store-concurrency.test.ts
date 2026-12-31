@@ -60,7 +60,7 @@ function expectSchemaIntact(dbPath: string): void {
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger'`)
       .all() as { name: string }[];
     expect(new Set(triggers.map(t => t.name))).toEqual(
-      new Set(["documents_ai", "documents_ad", "documents_au"])
+      new Set(["documents_ad", "documents_au_deactivate"])
     );
 
     const fts = db

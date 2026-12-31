@@ -763,15 +763,25 @@ export async function chunkMarkdownSemantically(
   }
   // Check the original Markdown structure, so literal markers/rules in code
   // fences remain searchable. Never rewrite text: positions stay source-exact.
+  // Both `chunks` and `scanned` are strictly ordered by position, so a single
+  // monotonic two-pointer sweep checks non-marker/non-rule overlap in O(N + M).
   const noiseReason = createStructuralNoiseCheck(content, options.structuralNoise);
+  let atomIndex = 0;
   return chunks.filter(chunk => {
-    if (noiseReason(chunk.pos, chunk.pos + chunk.text.length)) {
+    const chunkEnd = chunk.pos + chunk.text.length;
+    if (noiseReason(chunk.pos, chunkEnd)) {
       options.onStructuralOmission?.();
       return false;
     }
-    return chunk.text.trim().length > 0 && scanned.some(
-    atom => atom.kind !== "marker" && atom.kind !== "rule"
-      && atom.start < chunk.pos + chunk.text.length && atom.end > chunk.pos,
-    );
+    if (chunk.text.trim().length === 0) return false;
+    while (atomIndex < scanned.length) {
+      const atom = scanned[atomIndex]!;
+      if (atom.kind === "marker" || atom.kind === "rule" || atom.end <= chunk.pos) {
+        atomIndex++;
+        continue;
+      }
+      break;
+    }
+    return atomIndex < scanned.length && scanned[atomIndex]!.start < chunkEnd;
   });
 }

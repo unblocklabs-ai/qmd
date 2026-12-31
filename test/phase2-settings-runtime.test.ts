@@ -4,10 +4,14 @@ import { resolve } from "node:path";
 import { createDecisionClient, DecisionError, type DecisionClient } from "@unblocklabs/decisions";
 import { EmbedError, QmdError, isEmbedError } from "../src/errors.js";
 import {
+  DEFAULT_DENSE_SCOPE_THRESHOLD,
   DEFAULT_EMBED_MAX_DURATION_MS,
+  DEFAULT_SUGGESTION_BUDGET,
   REGISTERED_QMD_ENV_VARS,
   isLlmDisabled,
   isStrictCiEnv,
+  resolveChangeDetection,
+  resolveDenseScopeThreshold,
   resolveEmbedChunkRetries,
   resolveEmbedCommitGroup,
   resolveEmbedMaxDurationMs,
@@ -15,6 +19,7 @@ import {
   resolveSetting,
   resolveSqliteBusyTimeoutMs,
   resolveSqliteSynchronous,
+  resolveSuggestionBudget,
 } from "../src/settings.js";
 import { EmbeddingContextPool } from "../src/embedding/pool.js";
 import {
@@ -137,8 +142,29 @@ describe("P7 SettingsRegistry & Error primitives", () => {
     expect(resolveEmbedChunkRetries({ env: { QMD_EMBED_CHUNK_RETRIES: "0" } })).toBe(0);
     expect(resolveSetting("embed.cacheMaxEntries", { env: {} })).toBe(0);
     expect(resolveQueryTimeoutMs({ env: { QMD_QUERY_TIMEOUT_MS: "0" } })).toBe(0);
-    expect(resolveSqliteSynchronous({ env: {} })).toBe("FULL");
-    expect(resolveSqliteSynchronous({ env: { QMD_SQLITE_SYNCHRONOUS: "normal" } })).toBe("NORMAL");
+    expect(resolveSqliteSynchronous({ env: {} })).toBe("NORMAL");
+    expect(resolveSqliteSynchronous({ env: { QMD_SQLITE_SYNCHRONOUS: "full" } })).toBe("FULL");
+
+    // Phase 3 tunable retrieval & indexing settings (no arbitrary hardcoded caps).
+    expect(resolveDenseScopeThreshold({ env: {} })).toBe(DEFAULT_DENSE_SCOPE_THRESHOLD);
+    expect(resolveDenseScopeThreshold({ env: { QMD_DENSE_SCOPE_THRESHOLD: "0.5" } })).toBe(0.5);
+    expect(resolveDenseScopeThreshold({ env: { QMD_DENSE_SCOPE_THRESHOLD: "0" } })).toBe(0);
+    expect(resolveDenseScopeThreshold({ env: { QMD_DENSE_SCOPE_THRESHOLD: "-0.2" } })).toBe(0);
+    expect(resolveDenseScopeThreshold({ env: { QMD_DENSE_SCOPE_THRESHOLD: "1.8" } })).toBe(1);
+    expect(resolveDenseScopeThreshold({ call: 1.5, env: { QMD_DENSE_SCOPE_THRESHOLD: "0.2" } })).toBe(1);
+    expect(resolveDenseScopeThreshold({ env: { QMD_DENSE_SCOPE_THRESHOLD: "not-a-number" } })).toBe(
+      DEFAULT_DENSE_SCOPE_THRESHOLD,
+    );
+
+    expect(resolveChangeDetection({ env: {} })).toBe("stat");
+    expect(resolveChangeDetection({ env: { QMD_CHANGE_DETECTION: "HASH" } })).toBe("hash");
+    expect(resolveChangeDetection({ call: "stat", env: { QMD_CHANGE_DETECTION: "hash" } })).toBe("stat");
+    expect(resolveChangeDetection({ env: { QMD_CHANGE_DETECTION: "invalid" } })).toBe("stat");
+
+    expect(resolveSuggestionBudget({ env: {} })).toBe(DEFAULT_SUGGESTION_BUDGET);
+    expect(resolveSuggestionBudget({ env: { QMD_SUGGESTION_BUDGET: "0" } })).toBe(0);
+    expect(resolveSuggestionBudget({ env: { QMD_SUGGESTION_BUDGET: "2500" } })).toBe(2500);
+    expect(resolveSuggestionBudget({ call: 0, store: 500, env: { QMD_SUGGESTION_BUDGET: "2500" } })).toBe(0);
 
     // Primary and legacy SQLite busy timeout env vars both resolve, with 0 = fail-fast.
     expect(resolveSqliteBusyTimeoutMs({ env: {} })).toBe(120_000);

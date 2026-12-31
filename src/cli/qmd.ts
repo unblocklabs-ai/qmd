@@ -37,7 +37,6 @@ import {
   getEmbeddingFingerprint,
   getEmbeddingChunkStrategy,
   chunkDocumentByTokens,
-  clearCache,
   getCacheKey,
   getCachedResult,
   setCachedResult,
@@ -927,7 +926,6 @@ async function updateCollections(): Promise<void> {
   }
 
   console.log(`${c.bold}Updating ${collections.length} collection(s)...${c.reset}\n`);
-  let clearedCache = false;
 
   for (let i = 0; i < collections.length; i++) {
     const col = collections[i];
@@ -1010,10 +1008,6 @@ async function updateCollections(): Promise<void> {
       }
       console.log("");
       continue;
-    }
-    if (!clearedCache) {
-      clearCache(db);
-      clearedCache = true;
     }
     console.log(`\nIndexed: ${result.indexed} new, ${result.updated} updated, ${result.unchanged} unchanged, ${result.removed} removed`);
     reportSkippedReads(result.skippedFiles);
@@ -1974,7 +1968,6 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
     return;
   }
 
-  clearCache(db);
   if (result.indexed === 0 && result.updated === 0 && result.unchanged === 0 && result.skipped === 0) {
     console.log("No files found matching pattern.");
   }

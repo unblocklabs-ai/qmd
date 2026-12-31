@@ -13,6 +13,11 @@
 
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import {
+  resolveSqliteBusyTimeoutMs,
+  resolveSqliteSynchronous,
+  type SqliteSynchronousMode,
+} from "./settings.js";
 
 export const isBun = "Bun" in globalThis;
 
@@ -119,24 +124,25 @@ function enableWal(db: Database, budgetMs: number): void {
  * restores the upstream fail-fast behaviour). See
  * https://bun.sh/docs/api/sqlite#busy-timeout.
  */
-function resolveBusyTimeoutMs(): number {
-  const raw = process.env.QMD_SQLITE_BUSY_TIMEOUT;
-  const parsed = raw !== undefined && raw !== "" ? Number(raw) : Number.NaN;
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 120_000;
+export interface OpenDatabaseOptions {
+  /** Override SQLite PRAGMA synchronous mode (defaults to QMD_SQLITE_SYNCHRONOUS or NORMAL). */
+  synchronous?: SqliteSynchronousMode;
 }
 
-export function openDatabase(path: string): Database {
+export function openDatabase(path: string, options?: OpenDatabaseOptions): Database {
   const db = new _Database(path) as Database;
-  const busyTimeoutMs = resolveBusyTimeoutMs();
+  const busyTimeoutMs = resolveSqliteBusyTimeoutMs();
   db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
   enableWal(db, busyTimeoutMs);
+  const syncMode = resolveSqliteSynchronous({ call: options?.synchronous });
+  db.exec(`PRAGMA synchronous = ${syncMode}`);
   return db;
 }
 
-/** Use the writer's SQLite library for live WAL locks; do not change journal mode. */
+/** Use the writer's SQLite library for live WAL locks; do not change journal mode or synchronous mode. */
 export function openReadOnlyDatabase(path: string): Database {
   const db = new _Database(path, { readonly: true }) as Database;
-  db.exec(`PRAGMA busy_timeout = ${resolveBusyTimeoutMs()}`);
+  db.exec(`PRAGMA busy_timeout = ${resolveSqliteBusyTimeoutMs()}`);
   return db;
 }
 
