@@ -1,6 +1,16 @@
 import { getDefaultLlamaCpp } from "./llm.js";
 import { randomUUID } from "node:crypto";
-import { chunkDocumentAsync, getStoredChunkSpans, normalizeCjkForFTS, searchRankedFTS, type Store, type HybridQueryOptions, type HybridQueryResult } from "./store.js";
+import {
+  chunkDocumentAsync,
+  getEmbeddingChunkStrategy,
+  getEmbeddingFingerprint,
+  getStoredChunkSpans,
+  normalizeCjkForFTS,
+  searchRankedFTS,
+  type Store,
+  type HybridQueryOptions,
+  type HybridQueryResult,
+} from "./store.js";
 import {
   judgeQueryExcerpt,
   MAX_QUERY_EXCERPT_CHARS,
@@ -88,6 +98,13 @@ export async function discoverCandidates(store: Store, options: CandidateDiscove
     throw new Error("discovery query and intent must each be at most 12000 characters; query must not be blank");
   }
   options.signal?.throwIfAborted();
+  // #15: Preserve explicit empty collection scope without firing hooks or retrieval.
+  if (options.collection !== undefined) {
+    const scoped = (typeof options.collection === "string" ? [options.collection] : Array.from(options.collection))
+      .map(c => c.trim())
+      .filter(Boolean);
+    if (scoped.length === 0) return [];
+  }
   const candidates = new Map<string, DiscoveryCandidate>();
   const add = (hit: HybridQueryResult, method: DiscoveryCandidate["method"], rank: number) => {
     if (!hit.bestChunk.trim() || hit.bestChunk.length > MAX_QUERY_EXCERPT_CHARS) return;
@@ -117,12 +134,16 @@ export async function discoverCandidates(store: Store, options: CandidateDiscove
     const collections = typeof options.collection === "string" ? [options.collection] : options.collection;
     const marker = `qmd-match-${randomUUID()}`;
     const rows = searchRankedFTS(store.db, terms, options.limit, collections, options.allowedPaths, marker);
+    const embedModel = (store.llm ?? getDefaultLlamaCpp()).embedModelName;
+    const embedFingerprint = getEmbeddingFingerprint(embedModel, getEmbeddingChunkStrategy(store.db));
     for (const [rank, row] of rows.entries()) {
       options.signal?.throwIfAborted();
       const file = `qmd://${row.collection}/${row.path}`;
-      const stored = getStoredChunkSpans(store.db, row.hash)
-        .filter(span => span.pos >= 0 && span.chunk_len > 0 && span.pos + span.chunk_len <= row.doc.length)
-        .map(span => ({ pos: span.pos, text: row.doc.slice(span.pos, span.pos + span.chunk_len) }));
+      const stored = getStoredChunkSpans(store.db, row.hash, {
+        model: embedModel,
+        fingerprint: embedFingerprint,
+        doc: row.doc,
+      }).map(span => ({ pos: span.pos, text: row.doc.slice(span.pos, span.pos + span.chunk_len) }));
       const chunks = stored.length ? stored : await chunkDocumentAsync(row.doc,
         undefined, undefined, undefined, file, options.chunkStrategy === "semantic" ? "regex" : options.chunkStrategy);
       const selected = selectLexicalChunk(chunks, row.doc, row.highlighted, marker, options.intent);
@@ -157,6 +178,13 @@ export async function decisionQuery(store: Store, query: string, options: Hybrid
   }
   const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000);
   signal.throwIfAborted();
+  // #15: Preserve explicit empty collection scope before credential checks or retrieval.
+  if (options.collection !== undefined) {
+    const scoped = (typeof options.collection === "string" ? [options.collection] : Array.from(options.collection))
+      .map(c => c.trim())
+      .filter(Boolean);
+    if (scoped.length === 0) return [];
+  }
   // Credential resolution precedes retrieval. No local-reranker fallback or guessed key.
   const decision = options.skipRerank ? undefined : await resolveQueryDecisionContext(options.decisionModel);
   const apiKey = decision?.apiKey;

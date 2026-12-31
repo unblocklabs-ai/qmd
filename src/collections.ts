@@ -6,7 +6,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { join, dirname, resolve } from "path";
+import { basename, dirname, isAbsolute, join, resolve } from "path";
 import { qmdHomedir } from "./paths.js";
 import YAML from "yaml";
 
@@ -96,7 +96,7 @@ export function setConfigSource(source?: { configPath?: string; config?: Collect
     }
     configSource = { type: 'inline', config: source.config };
   } else if (source.configPath) {
-    configSource = { type: 'file', path: source.configPath };
+    configSource = { type: 'file', path: resolve(source.configPath) };
   } else {
     configSource = { type: 'file' };
   }
@@ -162,6 +162,49 @@ export function getLocalDbPath(configPath: string): string {
 }
 
 /**
+ * Whether a config path is project-local — i.e. discovered by walking up from
+ * the working directory rather than written by the user in their config dir.
+ *
+ * `findLocalConfigPath` and `qmd init` both use `.qmd/index.y{a,}ml`, and the
+ * global config lives in a directory named `qmd`, so the parent directory name
+ * separates the two cases without extra bookkeeping.
+ */
+export function isLocalConfigPath(configPath: string): boolean {
+  if (!configPath || configPath === "<inline>") return false;
+  return basename(dirname(resolve(configPath))) === ".qmd";
+}
+
+/**
+ * Canonical root directory for resolving relative collection paths in a config file:
+ * - For a project-local `.qmd/index.y{a,}ml` config: the project root (parent of `.qmd`)
+ * - For any other config file: the directory containing the config file
+ */
+export function resolveConfigRootDir(configPath: string): string {
+  const resolved = resolve(configPath);
+  return isLocalConfigPath(resolved) ? dirname(dirname(resolved)) : dirname(resolved);
+}
+
+/** Expand a leading `~` to the user home directory. */
+function expandUserPath(raw: string): string {
+  if (raw === "~") return qmdHomedir();
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) {
+    return join(qmdHomedir(), raw.slice(2));
+  }
+  return raw;
+}
+
+/**
+ * Resolve a collection `path` from a config file: `~` expansion, then relative
+ * paths against the config/project root directory rather than `process.cwd()`.
+ */
+export function resolveConfigCollectionPath(rawPath: string, configPath: string): string {
+  const expanded = expandUserPath(String(rawPath ?? "").trim());
+  if (!expanded) return resolveConfigRootDir(configPath);
+  if (isAbsolute(expanded)) return resolve(expanded);
+  return resolve(resolveConfigRootDir(configPath), expanded);
+}
+
+/**
  * Ensure config directory exists
  */
 function ensureConfigDir(): void {
@@ -175,20 +218,11 @@ function ensureConfigDir(): void {
 // Core functions
 // ============================================================================
 
-/**
- * Load configuration from the configured source.
- * - Inline config: returns the in-memory object directly
- * - File-based: reads from YAML file (default ~/.config/qmd/index.yml)
- * Returns empty config if file doesn't exist
- */
-export function loadConfig(path?: string): CollectionConfig {
-  // SDK inline config mode
-  if (path === undefined && configSource.type === 'inline') {
-    return configSource.config;
-  }
+function resolveConfigFilePath(path?: string): string {
+  return path ?? (configSource.type === 'file' ? configSource.path : undefined) ?? getConfigFilePath();
+}
 
-  // File-based config (SDK custom path or default)
-  const configPath = path ?? (configSource.type === 'file' ? configSource.path : undefined) ?? getConfigFilePath();
+function readConfigFile(configPath: string, resolvePaths: boolean): CollectionConfig {
   if (!existsSync(configPath)) {
     return { collections: {} };
   }
@@ -203,10 +237,43 @@ export function loadConfig(path?: string): CollectionConfig {
       config.collections = {};
     }
 
+    if (resolvePaths) {
+      for (const collection of Object.values(config.collections)) {
+        if (!collection || collection.projected || typeof collection.path !== "string") {
+          continue;
+        }
+        collection.path = resolveConfigCollectionPath(collection.path, configPath);
+      }
+    }
+
     return config;
   } catch (error) {
     throw new Error(`Failed to parse ${configPath}: ${error}`);
   }
+}
+
+export function loadRawConfig(path?: string): CollectionConfig {
+  if (path === undefined && configSource.type === 'inline') {
+    return configSource.config;
+  }
+  return readConfigFile(resolveConfigFilePath(path), false);
+}
+
+/**
+ * Load configuration from the configured source.
+ * - Inline config: returns the in-memory object directly
+ * - File-based: reads from YAML file (default ~/.config/qmd/index.yml) and
+ *   resolves relative collection paths against the config/project root directory
+ * Returns empty config if file doesn't exist
+ */
+export function loadConfig(path?: string): CollectionConfig {
+  // SDK inline config mode
+  if (path === undefined && configSource.type === 'inline') {
+    return configSource.config;
+  }
+
+  // File-based config (SDK custom path or default)
+  return readConfigFile(resolveConfigFilePath(path), true);
 }
 
 /**
@@ -239,7 +306,7 @@ export function saveConfig(config: CollectionConfig, path?: string): void {
 }
 
 export type ConfigAccess = { load: () => CollectionConfig; save: (config: CollectionConfig) => void };
-const defaultConfigAccess: ConfigAccess = { load: loadConfig, save: saveConfig };
+const defaultConfigAccess: ConfigAccess = { load: loadRawConfig, save: saveConfig };
 
 function namedCollection(name: string, collection: CollectionInput): NamedCollection {
   return { ...collection, name, path: collection.path ?? "", pattern: collection.pattern ?? "**/*.md" };
@@ -289,7 +356,7 @@ export function updateCollectionSettings(
   name: string,
   settings: { update?: string | null; includeByDefault?: boolean }
 ): boolean {
-  const config = loadConfig();
+  const config = loadRawConfig();
   const collection = config.collections[name];
   if (!collection) return false;
 

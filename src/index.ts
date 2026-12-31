@@ -53,6 +53,7 @@ import {
   type DocumentResult,
   type DocumentNotFound,
   type DocumentExcludedByIgnore,
+  type DocumentAmbiguous,
   type DocumentLookupError,
   type PassageRef,
   type SearchResult,
@@ -67,6 +68,8 @@ import {
   type SearchHooks,
   type ReindexProgress,
   type ReindexResult,
+  type SourceUnavailable,
+  type SourceUnavailableReason,
   type EmbedProgress,
   type EmbedResult,
   type ChunkStrategy,
@@ -89,6 +92,8 @@ export type { CandidateDiscoveryOptions, DiscoveryCandidate } from "./query.js";
 export type { DecisionModelOptions } from "./decision-query.js";
 import {
   loadConfig,
+  loadRawConfig,
+  resolveConfigCollectionPath,
   saveConfig,
   putCollection,
   removeCollection as collectionsRemoveCollection,
@@ -119,6 +124,7 @@ export type {
   DocumentResult,
   DocumentNotFound,
   DocumentExcludedByIgnore,
+  DocumentAmbiguous,
   DocumentLookupError,
   PassageRef,
   SearchResult,
@@ -133,6 +139,8 @@ export type {
   SearchHooks,
   ReindexProgress,
   ReindexResult,
+  SourceUnavailable,
+  SourceUnavailableReason,
   EmbedProgress,
   EmbedResult,
   Collection,
@@ -186,6 +194,7 @@ export type UpdateResult = {
   removed: number;
   skipped: number;
   needsEmbedding: number;
+  unavailable?: SourceUnavailable[];
 };
 
 /**
@@ -437,12 +446,14 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
   }
 
   const { configPath, config: inlineConfig } = options;
+  // File-backed write-through mutations load raw YAML so relative collection paths stay portable on disk.
   const configAccess: ConfigAccess | undefined = configPath
-    ? { load: () => loadConfig(configPath), save: config => saveConfig(config, configPath) }
+    ? { load: () => loadRawConfig(configPath), save: config => saveConfig(config, configPath) }
     : inlineConfig
       ? { load: () => inlineConfig, save: () => {} }
       : undefined;
-  const config = configAccess?.load();
+  // Initial sync to SQLite uses resolved collection paths.
+  const config = configPath ? loadConfig(configPath) : inlineConfig;
   const internal = createStoreInternal(options.dbPath);
   const db = internal.db;
   try {
@@ -477,17 +488,20 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
       if (!opts.query && !opts.queries) {
         throw new Error("search() requires either 'query' or 'queries'");
       }
-      // Normalize collection/collections
-      const collections = [
-        ...(opts.collection ? [opts.collection] : []),
-        ...(opts.collections ?? []),
-      ];
+      // Normalize collection/collections while preserving explicit empty arrays (#15).
+      const hasCollectionFilter = opts.collection !== undefined || opts.collections !== undefined;
+      const collections = hasCollectionFilter
+        ? [
+            ...(opts.collection !== undefined ? [opts.collection] : []),
+            ...(opts.collections ?? []),
+          ]
+        : undefined;
       const skipRerank = opts.rerank === false;
 
       if (opts.queries) {
         // Pre-expanded queries — use structuredSearch
         return structuredSearch(internal, opts.queries, {
-          collections: collections.length > 0 ? collections : undefined,
+          collections,
           limit: opts.limit,
           minScore: opts.minScore,
           explain: opts.explain,
@@ -502,7 +516,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
 
       // Literal vector + BM25 retrieval, then independent decision-model scoring.
       return hybridQuery(internal, opts.query!, {
-        collection: collections.length > 0 ? collections : undefined,
+        collection: collections,
         limit: opts.limit,
         minScore: opts.minScore,
         explain: opts.explain,
@@ -528,9 +542,16 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
 
     // Collection Management — write to SQLite + write-through to YAML/inline if configured
     addCollection: async (name, opts) => {
-      const collection = { ...opts, pattern: opts.pattern ?? "**/*.md" };
-      upsertStoreCollection(db, name, collection);
-      if (configAccess) putCollection(name, collection, configAccess);
+      const rawCollection = { ...opts, pattern: opts.pattern ?? "**/*.md" };
+      const storeCollection = (
+        configPath
+        && !rawCollection.projected
+        && typeof rawCollection.path === "string"
+      )
+        ? { ...rawCollection, path: resolveConfigCollectionPath(rawCollection.path, configPath) }
+        : rawCollection;
+      upsertStoreCollection(db, name, storeCollection);
+      if (configAccess) putCollection(name, rawCollection, configAccess);
     },
     removeCollection: async (name) => {
       const { removed } = storeRemoveCollection(db, name);
@@ -573,9 +594,9 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
         ? collections.filter(c => updateOpts.collections!.includes(c.name))
         : collections;
 
-      internal.clearCache();
-
       let totalIndexed = 0, totalUpdated = 0, totalUnchanged = 0, totalRemoved = 0, totalSkipped = 0;
+      const unavailable: SourceUnavailable[] = [];
+      let clearedCache = false;
 
       for (const col of filtered) {
         const result = await reindexCollection(internal, col.path, col.pattern || "**/*.md", col.name, {
@@ -590,6 +611,19 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
         totalUnchanged += result.unchanged;
         totalRemoved += result.removed;
         totalSkipped += result.skipped;
+        const wroteChanges = result.indexed + result.updated + result.removed > 0;
+        if (result.unavailable?.length) {
+          unavailable.push(...result.unavailable);
+          if (wroteChanges && !clearedCache) {
+            internal.clearCache();
+            clearedCache = true;
+          }
+          continue;
+        }
+        if (!clearedCache) {
+          internal.clearCache();
+          clearedCache = true;
+        }
       }
 
       return {
@@ -600,6 +634,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
         removed: totalRemoved,
         skipped: totalSkipped,
         needsEmbedding: internal.getHashesNeedingEmbedding(),
+        ...(unavailable.length > 0 ? { unavailable } : {}),
       };
     },
 

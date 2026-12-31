@@ -168,7 +168,9 @@ async function createMcpServer(store: QMDStore, inflight?: InflightGate): Promis
       if ("error" in result) {
         const text = result.error === "excluded_by_ignore"
           ? `Document excluded by ignore rule: ${decodedPath}\nCollection: ${result.collection}\nMatched path: ${result.path}\nIgnore rule: ${result.rule}`
-          : `Document not found: ${decodedPath}`;
+          : result.error === "ambiguous"
+            ? `Ambiguous document reference: ${decodedPath}\n\nMatching documents:\n${result.candidates.map(c => `  - ${c}`).join('\n')}`
+            : `Document not found: ${decodedPath}`;
         return { contents: [{ uri: uri.href, text }] };
       }
 
@@ -231,7 +233,9 @@ async function createMcpServer(store: QMDStore, inflight?: InflightGate): Promis
       if ("error" in result) {
         let msg = result.error === "excluded_by_ignore"
           ? `Document excluded by ignore rule: ${file}\nCollection: ${result.collection}\nMatched path: ${result.path}\nIgnore rule: ${result.rule}`
-          : `Document not found: ${file}`;
+          : result.error === "ambiguous"
+            ? `Ambiguous document reference: ${file}\n\nMatching documents:\n${result.candidates.map(c => `  - ${c}`).join('\n')}`
+            : `Document not found: ${file}`;
         if (result.error === "not_found" && result.similarFiles.length > 0) {
           msg += `\n\nDid you mean one of these?\n${result.similarFiles.map(s => `  - ${s}`).join('\n')}`;
         }

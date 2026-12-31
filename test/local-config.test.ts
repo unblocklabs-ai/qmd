@@ -1,9 +1,17 @@
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, test } from "vitest";
-import { findLocalConfigPath, getLocalDbPath } from "../src/collections.js";
+import {
+  addContext,
+  findLocalConfigPath,
+  getCollection,
+  getLocalDbPath,
+  listCollections,
+  loadConfig,
+  setConfigSource,
+} from "../src/collections.js";
 
 function cliCommandArgs(command: string): { bin: string; args: string[] } {
   const cliPath = join(process.cwd(), "src/cli/qmd.ts");
@@ -94,5 +102,88 @@ describe("local .qmd project config", () => {
     expect(output).not.toContain("env-embed-model");
     expect(existsSync(localIndex)).toBe(true);
     expect(existsSync(join(home, ".cache", "qmd", "index.sqlite"))).toBe(false);
+  });
+
+  test("resolves project-local relative collection paths against project root from nested cwd (A3)", () => {
+    const root = tempProject();
+    const nested = join(root, "packages", "app", "src");
+    mkdirSync(join(root, ".qmd"), { recursive: true });
+    mkdirSync(join(root, "docs"), { recursive: true });
+    mkdirSync(nested, { recursive: true });
+
+    const configPath = join(root, ".qmd", "index.yml");
+    writeFileSync(
+      configPath,
+      [
+        "collections:",
+        "  docs:",
+        "    path: ./docs",
+        '    pattern: "**/*.md"',
+        "  sessions:",
+        "    projected: true",
+        "",
+      ].join("\n"),
+      "utf-8",
+    );
+
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(nested);
+      setConfigSource({ configPath });
+
+      const expectedDocsPath = join(root, "docs");
+      const config = loadConfig();
+      expect(config.collections.docs?.path).toBe(expectedDocsPath);
+      expect(config.collections.sessions?.path).toBeUndefined();
+      expect(getCollection("docs")?.path).toBe(expectedDocsPath);
+      expect(listCollections().find(c => c.name === "docs")?.path).toBe(expectedDocsPath);
+      expect(loadConfig(configPath).collections.docs?.path).toBe(expectedDocsPath);
+
+      // Mutating metadata should not overwrite the checked-in relative path in YAML.
+      expect(addContext("docs", "/", "Project docs")).toBe(true);
+      expect(readFileSync(configPath, "utf-8")).toContain("path: ./docs");
+    } finally {
+      setConfigSource();
+      process.chdir(prevCwd);
+    }
+  });
+
+  test("resolves relative paths in explicit non-.qmd config files against config dir and keeps inline config intact", () => {
+    const root = tempProject();
+    const configDir = join(root, "workspace");
+    const otherCwd = join(root, "elsewhere");
+    mkdirSync(join(configDir, "notes"), { recursive: true });
+    mkdirSync(otherCwd, { recursive: true });
+
+    const configPath = join(configDir, "custom.yml");
+    writeFileSync(
+      configPath,
+      [
+        "collections:",
+        "  notes:",
+        "    path: ./notes",
+        '    pattern: "**/*.md"',
+        "",
+      ].join("\n"),
+      "utf-8",
+    );
+
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(otherCwd);
+      expect(loadConfig(configPath).collections.notes?.path).toBe(join(configDir, "notes"));
+
+      setConfigSource({
+        config: {
+          collections: {
+            inlineDocs: { path: "./inline-docs", pattern: "**/*.md" },
+          },
+        },
+      });
+      expect(loadConfig().collections.inlineDocs?.path).toBe("./inline-docs");
+    } finally {
+      setConfigSource();
+      process.chdir(prevCwd);
+    }
   });
 });

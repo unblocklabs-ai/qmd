@@ -9,7 +9,7 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } fr
 import { openDatabase, loadSqliteVec } from "../src/db.js";
 import type { Database } from "../src/db.js";
 import { getDefaultLlamaCpp, disposeDefaultLlamaCpp } from "../src/llm";
-import { unlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { mkdtemp, writeFile, readdir, unlink, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -981,6 +981,67 @@ describe("MCP HTTP Transport", () => {
     expect(json.result.content[0].text).toContain("Document not found: readm.md");
     expect(json.result.content[0].text).toContain("Did you mean one of these?");
     expect(json.result.content[0].text).toContain("readme.md");
+  });
+
+  test("POST /mcp get and resources/read report ambiguous document references with candidates", async () => {
+    const ambigDir = mkdtempSync(join(tmpdir(), "qmd-mcp-ambig-"));
+    const ambigDbPath = join(ambigDir, "ambig.sqlite");
+    const ambigDb = openDatabase(ambigDbPath);
+    initTestDatabase(ambigDb);
+    syncConfigToDb(ambigDb, {
+      collections: { docs: { path: "/test/docs", pattern: "**/*.md" } },
+    });
+    const now = new Date().toISOString();
+    ambigDb.prepare("INSERT INTO content (hash, doc, created_at) VALUES (?, ?, ?)").run("h_amb_a", "# A\n\nAlpha", now);
+    ambigDb.prepare("INSERT INTO content (hash, doc, created_at) VALUES (?, ?, ?)").run("h_amb_b", "# B\n\nBeta", now);
+    ambigDb.prepare("INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active) VALUES (?, ?, ?, ?, ?, ?, 1)").run("docs", "a/notes.md", "A", "h_amb_a", now, now);
+    ambigDb.prepare("INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active) VALUES (?, ?, ?, ?, ?, ?, 1)").run("docs", "b/notes.md", "B", "h_amb_b", now, now);
+    ambigDb.close();
+
+    const ambigHandle = await startMcpHttpServer(0, { dbPath: ambigDbPath, quiet: true });
+    const ambigBaseUrl = `http://localhost:${ambigHandle.port}`;
+    try {
+      const headers = {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "Mcp-Protocol-Version": "2026-07-28",
+      };
+      const getResp = await fetch(`${ambigBaseUrl}/mcp`, {
+        method: "POST",
+        headers: { ...headers, "Mcp-Method": "tools/call", "Mcp-Name": "get" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "get", arguments: { file: "notes.md" }, _meta: mcpMeta },
+        }),
+      });
+      const getJson = await getResp.json();
+      expect(getResp.status).toBe(200);
+      expect(getJson.result.isError).toBe(true);
+      expect(getJson.result.content[0].text).toContain("Ambiguous document reference: notes.md");
+      expect(getJson.result.content[0].text).toContain("qmd://docs/a/notes.md");
+      expect(getJson.result.content[0].text).toContain("qmd://docs/b/notes.md");
+
+      const readResp = await fetch(`${ambigBaseUrl}/mcp`, {
+        method: "POST",
+        headers: { ...headers, "Mcp-Method": "resources/read", "Mcp-Name": "qmd://notes.md" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "resources/read",
+          params: { uri: "qmd://notes.md", _meta: mcpMeta },
+        }),
+      });
+      const readJson = await readResp.json();
+      expect(readResp.status).toBe(200);
+      expect(readJson.result.contents[0].text).toContain("Ambiguous document reference: notes.md");
+      expect(readJson.result.contents[0].text).toContain("qmd://docs/a/notes.md");
+      expect(readJson.result.contents[0].text).toContain("qmd://docs/b/notes.md");
+    } finally {
+      await ambigHandle.stop();
+      rmSync(ambigDir, { recursive: true, force: true });
+    }
   });
 
   test("POST /mcp status returns real structuredContent and resources/read decodes space-containing URIs", async () => {

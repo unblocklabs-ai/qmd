@@ -1,7 +1,10 @@
 import { isBun, openDatabase } from "../db.js";
 import type { Database, SQLiteValue } from "../db.js";
-import { glob } from "tinyglobby";
 import { spawn as nodeSpawn } from "child_process";
+import {
+  captureConfigHookFreeze,
+  verifyConfigHookFreeze,
+} from "../sync/reconcile.js";
 import { isQmdMcpPid, mcpDaemonStateFiles } from "./mcp-pid.js";
 import { embedLockPathForDb, tryAcquireEmbedLock, EMBED_LOCK_BUSY_MESSAGE } from "./embed-lock.js";
 import { fileURLToPath } from "url";
@@ -12,7 +15,6 @@ import { createInterface } from "readline/promises";
 import {
   getPwd,
   getRealPath,
-  isPathInsideDir,
   homedir,
   resolve,
   enableProductionMode,
@@ -30,7 +32,6 @@ import {
   clearAllEmbeddings,
   insertEmbedding,
   getStatus,
-  hashContent,
   extractTitle,
   formatDocForEmbedding,
   getEmbeddingFingerprint,
@@ -47,15 +48,7 @@ import {
   isDocid,
   resolveVirtualPath,
   toVirtualPath,
-  insertContent,
-  insertDocument,
   findActiveDocument,
-  findOrMigrateLegacyDocument,
-  updateDocumentTitle,
-  updateDocument,
-  deactivateDocument,
-  getActiveDocumentPaths,
-  cleanupOrphanedContent,
   countOrphanedVectors,
   previewCleanup,
   runCleanup,
@@ -73,8 +66,6 @@ import {
   DEFAULT_RERANK_MODEL,
   DEFAULT_QUERY_MODEL,
   DEFAULT_GLOB,
-  splitGlobMask,
-  normalizeContentForIndex,
   DEFAULT_MULTI_GET_MAX_BYTES,
   createStore,
   getDefaultDbPath,
@@ -105,6 +96,7 @@ import {
   listAllContexts,
   setConfigIndexName,
   loadConfig,
+  loadRawConfig,
   saveConfig,
   setConfigSource,
   findLocalConfigPath,
@@ -118,6 +110,7 @@ import {
   decideLocalConfigGate,
   gatedItems,
   hasGatedItems,
+  hookDigest,
   isCollectionPathInsideProject,
   isLocalConfigPath,
   isLocalConfigTrustOptedIn,
@@ -711,8 +704,7 @@ function builtinModels(): BuiltinModels {
  * Read from the YAML rather than the synced SQLite copy so `qmd trust`
  * and `qmd update` always digest the same set.
  */
-function collectSensitiveSnapshot(): SensitiveSnapshot {
-  const config = loadConfig();
+function collectSensitiveSnapshot(config: CollectionConfig = loadConfig()): SensitiveSnapshot {
   const filesystemCollections = Object.entries(config.collections ?? {}).filter(([, col]) => !col.projected);
   return {
     hooks: filesystemCollections
@@ -786,17 +778,27 @@ function printGatedItems(gated: GatedItems): void {
   }
 }
 
+type LocalConfigTrustResolution = {
+  allowed: boolean;
+  configPath: string;
+  config: CollectionConfig;
+  sensitiveDigest: string;
+};
+
 /**
  * Decide whether this run may use gated fields from a project-local config
  * (update hooks, out-of-project collection paths, custom model URIs).
- * Returns false when those must be skipped — in-project indexing still
- * proceeds, since that is what the caller asked for.
+ * Returns the frozen verified config snapshot alongside `allowed` (F9).
  */
-async function resolveLocalConfigTrust(): Promise<boolean> {
+async function resolveLocalConfigTrust(): Promise<LocalConfigTrustResolution> {
   const configPath = getConfigPath();
-  const snapshot = collectSensitiveSnapshot();
+  const config = loadConfig();
+  const snapshot = collectSensitiveSnapshot(config);
+  const digest = localConfigDigest(configPath, snapshot);
   const gated = localConfigGated(configPath, snapshot);
-  if (!hasGatedItems(gated)) return true;
+  if (!hasGatedItems(gated)) {
+    return { allowed: true, configPath, config, sensitiveDigest: digest };
+  }
 
   const decision = decideLocalConfigGate({
     configPath,
@@ -805,7 +807,9 @@ async function resolveLocalConfigTrust(): Promise<boolean> {
     isInteractive: !!process.stdin.isTTY && !!process.stdout.isTTY,
   });
 
-  if (decision.action === "run") return true;
+  if (decision.action === "run") {
+    return { allowed: true, configPath, config, sensitiveDigest: decision.digest };
+  }
 
   printGatedItems(gated);
   console.log(`${c.dim}Config that came with a checkout is not trusted by default.${c.reset}`);
@@ -813,17 +817,17 @@ async function resolveLocalConfigTrust(): Promise<boolean> {
   if (decision.action === "skip") {
     console.log(`${c.yellow}Skipping them — no terminal to confirm on. Indexing of this project continues.${c.reset}`);
     console.log(`${c.dim}Approve with 'qmd trust', or set QMD_TRUST_LOCAL_CONFIG=1 for unattended runs.${c.reset}\n`);
-    return false;
+    return { allowed: false, configPath, config, sensitiveDigest: decision.digest };
   }
 
   const approved = await confirmOnTty("Trust this project's .qmd config? [y/N] ");
   if (!approved) {
     console.log(`${c.yellow}Skipped. Indexing of this project continues.${c.reset}\n`);
-    return false;
+    return { allowed: false, configPath, config, sensitiveDigest: decision.digest };
   }
   recordTrust(configPath, decision.digest);
   console.log(`${c.green}Trusted ${configPath}.${c.reset} ${c.dim}Editing a hook, path, or model will ask again.${c.reset}\n`);
-  return true;
+  return { allowed: true, configPath, config, sensitiveDigest: decision.digest };
 }
 
 /**
@@ -884,14 +888,35 @@ function manageTrust(subcommand?: string): void {
 
 async function updateCollections(): Promise<void> {
   // Prompt before opening the store so an approval is visible to getStore (#889).
-  const allowed = await resolveLocalConfigTrust();
+  const trust = await resolveLocalConfigTrust();
+  // A project-local .qmd/index.yml travels with a `git clone`, so its `update:`
+  // hooks, out-of-project collection paths, and custom model URIs are somebody
+  // else's choices until the user says otherwise (#886, #889).
+  const hooksAllowed = trust.allowed;
+  const configPath = trust.configPath;
 
-  const db = getDb();
   const storeInstance = getStore();
-  // Collections are defined in YAML; no duplicate cleanup needed.
+  const db = storeInstance.db;
 
-  // Clear Ollama cache on update
-  clearCache(db);
+  // F9: getStore() may legitimately backfill `models:` into the YAML via
+  // ensureModelsConfiguredForCli() (including model env overrides). Verify that
+  // update hooks and collection paths did not change vs the trust-verified
+  // snapshot, then freeze the post-getStore raw file bytes + digest for
+  // mid-run hook tampering detection.
+  const preStoreSnapshot = collectSensitiveSnapshot(trust.config);
+  const postStoreSnapshot = collectSensitiveSnapshot();
+  const preStorePaths = JSON.stringify(preStoreSnapshot.paths.map(p => [p.collection, p.path]).sort());
+  const postStorePaths = JSON.stringify(postStoreSnapshot.paths.map(p => [p.collection, p.path]).sort());
+  if (
+    hookDigest(postStoreSnapshot.hooks) !== hookDigest(preStoreSnapshot.hooks)
+    || postStorePaths !== preStorePaths
+  ) {
+    console.error(`${c.yellow}✗ Config file ${configPath} changed after trust verification; refusing to run update.${c.reset}`);
+    closeDb();
+    process.exit(1);
+  }
+  const postStoreDigest = localConfigDigest(configPath, postStoreSnapshot);
+  const hookFreeze = captureConfigHookFreeze(configPath, trust.config, postStoreDigest);
 
   const collections = listCollections(db).filter(col => !col.projected);
 
@@ -901,31 +926,37 @@ async function updateCollections(): Promise<void> {
     return;
   }
 
-  // A project-local .qmd/index.yml travels with a `git clone`, so its `update:`
-  // hooks, out-of-project collection paths, and custom model URIs are somebody
-  // else's choices until the user says otherwise (#886, #889).
-  const hooksAllowed = allowed;
-  const configPath = getConfigPath();
-
   console.log(`${c.bold}Updating ${collections.length} collection(s)...${c.reset}\n`);
+  let clearedCache = false;
 
   for (let i = 0; i < collections.length; i++) {
     const col = collections[i];
     if (!col) continue;
     console.log(`${c.cyan}[${i + 1}/${collections.length}]${c.reset} ${c.bold}${col.name}${c.reset} ${c.dim}(${col.glob_pattern})${c.reset}`);
 
-    // Execute custom update command if specified in YAML
-    const yamlCol = getCollectionFromYaml(col.name);
-    const rawPath = yamlCol?.path ?? col.pwd;
+    // F9: Use the trust-verified config snapshot captured before the loop
+    // instead of re-reading raw YAML from disk per collection.
+    const frozenCol = hookFreeze.config.collections[col.name];
+    const rawPath = frozenCol?.path ?? col.pwd;
     if (!hooksAllowed && isLocalConfigPath(configPath) && !isCollectionPathInsideProject(configPath, rawPath)) {
       console.log(`${c.yellow}Skipping collection '${col.name}' — path ${rawPath} is outside this project and this .qmd config is not trusted.${c.reset}`);
       console.log(`${c.dim}Approve with 'qmd trust'.${c.reset}\n`);
       continue;
     }
-    if (yamlCol?.update && hooksAllowed) {
-      console.log(`${c.dim}    Running update command: ${yamlCol.update}${c.reset}`);
+    if (frozenCol?.update && hooksAllowed) {
+      const integrity = verifyConfigHookFreeze(
+        hookFreeze,
+        () => localConfigDigest(configPath, collectSensitiveSnapshot()),
+      );
+      if (!integrity.ok) {
+        console.error(`${c.yellow}✗ Refusing to run update command for '${col.name}': ${integrity.reason}.${c.reset}`);
+        console.error(`${c.dim}Re-run 'qmd update' to verify the updated config.${c.reset}`);
+        closeDb();
+        process.exit(1);
+      }
+      console.log(`${c.dim}    Running update command: ${frozenCol.update}${c.reset}`);
       try {
-        const proc = nodeSpawn("bash", ["-c", yamlCol.update], {
+        const proc = nodeSpawn("bash", ["-c", frozenCol.update], {
           cwd: col.pwd,
           stdio: ["ignore", "pipe", "pipe"],
         });
@@ -961,7 +992,7 @@ async function updateCollections(): Promise<void> {
     progress.indeterminate();
 
     const result = await reindexCollection(storeInstance, col.pwd, col.glob_pattern, col.name, {
-      ignorePatterns: yamlCol?.ignore,
+      ignorePatterns: frozenCol?.ignore,
       onProgress: (info) => {
         progress.set((info.current / info.total) * 100);
         const elapsed = (Date.now() - startTime) / 1000;
@@ -973,6 +1004,17 @@ async function updateCollections(): Promise<void> {
     });
 
     progress.clear();
+    if (result.unavailable?.length) {
+      for (const item of result.unavailable) {
+        console.warn(`${c.yellow}⚠ Skipping collection '${item.collection}' (${item.reason}): ${item.detail} — existing indexed documents preserved.${c.reset}`);
+      }
+      console.log("");
+      continue;
+    }
+    if (!clearedCache) {
+      clearCache(db);
+      clearedCache = true;
+    }
     console.log(`\nIndexed: ${result.indexed} new, ${result.updated} updated, ${result.unchanged} unchanged, ${result.removed} removed`);
     reportSkippedReads(result.skippedFiles);
     if (result.orphanedCleaned > 0) {
@@ -1275,6 +1317,10 @@ function getDocument(filename: string, fromLine?: number, maxLines?: number, lin
       console.error(`Collection: ${doc.collection}`);
       console.error(`Matched path: ${doc.path}`);
       console.error(`Ignore rule: ${doc.rule}`);
+    } else if (doc.error === "ambiguous") {
+      console.error(`Ambiguous document reference: ${filename}`);
+      console.error("Matching documents:");
+      for (const candidate of doc.candidates) console.error(`  ${candidate}`);
     } else {
       console.error(`Document not found: ${filename}`);
       if (doc.similarFiles.length > 0) {
@@ -1894,13 +1940,9 @@ function collectionRename(oldName: string, newName: string): void {
 }
 
 async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, collectionName?: string, suppressEmbedNotice: boolean = false, ignorePatterns?: string[]): Promise<void> {
-  const db = getDb();
+  const storeInstance = getStore();
+  const db = storeInstance.db;
   const resolvedPwd = pwd || getPwd();
-  const now = new Date().toISOString();
-  const excludeDirs = ["node_modules", ".git", ".cache", "vendor", "dist", "build"];
-
-  // Clear Ollama cache on index
-  clearCache(db);
 
   // Collection name must be provided (from YAML)
   if (!collectionName) {
@@ -1909,136 +1951,41 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
 
   console.log(`Collection: ${resolvedPwd} (${globPattern})`);
 
-  progress.indeterminate();
-  const allIgnore = [
-    ...excludeDirs.map(d => `**/${d}/**`),
-    ...(ignorePatterns || []),
-  ];
-  const allFiles: string[] = await glob(splitGlobMask(globPattern), {
-    cwd: resolvedPwd,
-    expandDirectories: false,
-    onlyFiles: true,
-    followSymbolicLinks: false,
-    dot: false,
-    ignore: allIgnore,
-  });
-  // Filter hidden files/folders (dot: false handles top-level but not nested)
-  const files = allFiles.filter(file => {
-    const parts = file.split("/");
-    return !parts.some(part => part.startsWith("."));
-  });
-
-  const total = files.length;
-  const hasNoFiles = total === 0;
-  if (hasNoFiles) {
-    progress.clear();
-    console.log("No files found matching pattern.");
-    // Continue so the deactivation pass can mark previously indexed docs as inactive.
-  }
-
-  let indexed = 0, updated = 0, unchanged = 0, processed = 0;
-  const skippedFiles: { file: string; code: string }[] = [];
-  const seenPaths = new Set<string>();
-  // Literal paths of every file in this scan. Passed to the legacy-path
-  // migration so it never adopts a row that still belongs to a live file.
-  const livePaths = new Set(files.map(f => f.replace(/\\/g, '/')));
   const startTime = Date.now();
+  progress.indeterminate();
+  const result = await reindexCollection(storeInstance, resolvedPwd, globPattern, collectionName, {
+    ignorePatterns,
+    onProgress: (info) => {
+      progress.set((info.current / info.total) * 100);
+      const elapsed = (Date.now() - startTime) / 1000;
+      const rate = info.current / elapsed;
+      const remaining = (info.total - info.current) / rate;
+      const eta = info.current > 2 ? ` ETA: ${formatETA(remaining)}` : "";
+      if (isTTY) process.stderr.write(`\rIndexing: ${info.current}/${info.total}${eta}        `);
+    },
+  });
 
-  for (const relativeFile of files) {
-    const filepath = getRealPath(resolve(resolvedPwd, relativeFile));
-    // Store the literal relative path — handelize() is NOT applied at index time.
-    const path = relativeFile.replace(/\\/g, '/');
-    if (!isPathInsideDir(resolvedPwd, filepath)) {
-      processed++;
-      skippedFiles.push({ file: relativeFile, code: "OUTSIDE_COLLECTION" });
-      progress.set((processed / total) * 100);
-      continue;
+  progress.clear();
+  if (result.unavailable?.length) {
+    for (const item of result.unavailable) {
+      console.warn(`${c.yellow}⚠ Skipping collection '${item.collection}' (${item.reason}): ${item.detail} — existing indexed documents preserved.${c.reset}`);
     }
-    seenPaths.add(path);
-
-    let content: string;
-    try {
-      content = readFileSync(filepath, "utf-8");
-    } catch (err) {
-      // Skip files that can't be read (ETIMEDOUT, EAGAIN, EACCES, …) (#460)
-      processed++;
-      skippedFiles.push({ file: relativeFile, code: fsErrorCode(err) });
-      progress.set((processed / total) * 100);
-      continue;
-    }
-
-    content = normalizeContentForIndex(content, relativeFile);
-
-    // Skip empty files - nothing useful to index
-    if (!content.trim()) {
-      seenPaths.delete(path);
-      processed++;
-      continue;
-    }
-
-    const hash = await hashContent(content);
-    const title = extractTitle(content, relativeFile);
-
-    // Check if document exists (also migrates legacy lowercase paths)
-    const existing = findOrMigrateLegacyDocument(db, collectionName, path, livePaths);
-
-    if (existing) {
-      if (existing.hash === hash) {
-        // Hash unchanged, but check if title needs updating
-        if (existing.title !== title) {
-          updateDocumentTitle(db, existing.id, title, now);
-          updated++;
-        } else {
-          unchanged++;
-        }
-      } else {
-        // Content changed - insert new content hash and update document
-        insertContent(db, hash, content, now);
-        const stat = statSync(filepath);
-        updateDocument(db, existing.id, title, hash,
-          stat ? new Date(stat.mtime).toISOString() : now);
-        updated++;
-      }
-    } else {
-      // New document - insert content and document
-      indexed++;
-      insertContent(db, hash, content, now);
-      const stat = statSync(filepath);
-      insertDocument(db, collectionName, path, title, hash,
-        stat ? new Date(stat.birthtime).toISOString() : now,
-        stat ? new Date(stat.mtime).toISOString() : now);
-    }
-
-    processed++;
-    progress.set((processed / total) * 100);
-    const elapsed = (Date.now() - startTime) / 1000;
-    const rate = processed / elapsed;
-    const remaining = (total - processed) / rate;
-    const eta = processed > 2 ? ` ETA: ${formatETA(remaining)}` : "";
-    if (isTTY) process.stderr.write(`\rIndexing: ${processed}/${total}${eta}        `);
+    closeDb();
+    return;
   }
 
-  // Deactivate documents in this collection that no longer exist
-  const allActive = getActiveDocumentPaths(db, collectionName);
-  let removed = 0;
-  for (const path of allActive) {
-    if (!seenPaths.has(path)) {
-      deactivateDocument(db, collectionName, path);
-      removed++;
-    }
+  clearCache(db);
+  if (result.indexed === 0 && result.updated === 0 && result.unchanged === 0 && result.skipped === 0) {
+    console.log("No files found matching pattern.");
   }
-
-  // Clean up orphaned content hashes (content not referenced by any document)
-  const orphanedContent = cleanupOrphanedContent(db);
 
   // Check if vector index needs updating
   const needsEmbedding = getHashesNeedingEmbedding(db);
 
-  progress.clear();
-  console.log(`\nIndexed: ${indexed} new, ${updated} updated, ${unchanged} unchanged, ${removed} removed`);
-  reportSkippedReads(skippedFiles);
-  if (orphanedContent > 0) {
-    console.log(`Cleaned up ${orphanedContent} orphaned content hash(es)`);
+  console.log(`\nIndexed: ${result.indexed} new, ${result.updated} updated, ${result.unchanged} unchanged, ${result.removed} removed`);
+  reportSkippedReads(result.skippedFiles);
+  if (result.orphanedCleaned > 0) {
+    console.log(`Cleaned up ${result.orphanedCleaned} orphaned content hash(es)`);
   }
 
   if (needsEmbedding > 0 && !suppressEmbedNotice) {
@@ -2046,14 +1993,6 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
   }
 
   closeDb();
-}
-
-function fsErrorCode(err: unknown): string {
-  if (err && typeof err === "object" && "code" in err) {
-    const code = (err as { code: unknown }).code;
-    if (typeof code === "string" && code.length > 0) return code;
-  }
-  return "ERROR";
 }
 
 function reportSkippedReads(skippedFiles: { file: string; code: string }[]): void {
@@ -2107,7 +2046,8 @@ function parseEmbedTimeoutOption(value: unknown): number | undefined {
 
 function ensureModelsConfiguredForCli(): { embed: string; generate: string; rerank: string } {
   try {
-    const config = loadConfig();
+    // Load raw config so saving backfilled model defaults preserves relative collection paths.
+    const config = loadRawConfig();
     const models = resolveModels(config.models);
     const current = config.models ?? {};
     if (current.embed !== models.embed || current.generate !== models.generate || current.rerank !== models.rerank) {
@@ -2172,8 +2112,18 @@ async function vectorIndex(
       console.log(`${c.yellow}Force re-indexing: clearing all vectors...${c.reset}`);
     }
 
-    // Check if there's work to do before starting
-    const hashesToEmbed = getHashesNeedingEmbedding(db, batchOptions?.collection, model);
+    // #16: Check pending count against the requested chunk strategy so
+    // `qmd embed --chunk-strategy auto` on an already-embedded index does not exit as a no-op.
+    const storedChunkStrategy = getEmbeddingChunkStrategy(db);
+    if (batchOptions?.collection && batchOptions.chunkStrategy && batchOptions.chunkStrategy !== storedChunkStrategy) {
+      throw new Error("Changing chunk strategy requires embedding the full index; omit --collection");
+    }
+    const hashesToEmbed = getHashesNeedingEmbedding(
+      db,
+      batchOptions?.collection,
+      model,
+      batchOptions?.chunkStrategy,
+    );
     if (hashesToEmbed === 0 && !force) {
       console.log(`${c.green}✓ All content hashes already have embeddings.${c.reset}`);
       closeDb();
@@ -2652,13 +2602,14 @@ function outputResults(results: OutputRow[], query: string, opts: OutputOptions)
 }
 
 // Resolve -c collection filter: supports single string, array, or undefined.
-// Returns validated collection names (exits on unknown collection).
-function resolveCollectionFilter(raw: string | string[] | undefined, useDefaults: boolean = false): string[] {
-  // If no filter specified and useDefaults is true, use default collections
+// Returns validated collection names (exits on unknown collection), or undefined
+// when no collection filter applies. Preserves an empty array `[]` when every
+// configured collection is excluded from defaults (#15).
+function resolveCollectionFilter(raw: string | string[] | undefined, useDefaults: boolean = false): string[] | undefined {
   if (!raw && useDefaults) {
-    return getDefaultCollectionNames();
+    return configExists() ? getDefaultCollectionNames() : undefined;
   }
-  if (!raw) return [];
+  if (!raw) return undefined;
   const names = Array.isArray(raw) ? raw : [raw];
   const validated: string[] = [];
   for (const name of names) {
@@ -2673,9 +2624,10 @@ function resolveCollectionFilter(raw: string | string[] | undefined, useDefaults
   return validated;
 }
 
-// Pass 0/1/N collection names through to store search (search each, then merge).
-function collectionSearchFilter(names: string[]): string | string[] | undefined {
-  if (names.length === 0) return undefined;
+// Pass collection scope through to store search without widening `[]` to global (#15).
+function collectionSearchFilter(names: string[] | undefined): string | string[] | undefined {
+  if (names === undefined) return undefined;
+  if (names.length === 0) return [];
   if (names.length === 1) return names[0];
   return names;
 }
@@ -2701,6 +2653,14 @@ async function vectorSearch(query: string, opts: OutputOptions, _model: string =
   // Validate collection filter (supports multiple -c flags)
   // Use default collections if none specified
   const collectionNames = resolveCollectionFilter(opts.collection, true);
+
+  // #15: If every configured collection is excluded from defaults, return 0 results
+  // without widening to global search or spinning up an LLM session.
+  if (collectionNames !== undefined && collectionNames.length === 0) {
+    closeDb();
+    printEmptySearchResults(opts.format);
+    return;
+  }
 
   checkIndexHealth(store.db);
 
@@ -4338,7 +4298,7 @@ if (isMain) {
         // reporting success because no pending docs match a nonexistent name.
         // embed operates on a single collection; only the first value is used.
         const embedValidatedCollections = resolveCollectionFilter(cli.opts.collection, false);
-        const embedCollection = embedValidatedCollections[0];
+        const embedCollection = embedValidatedCollections?.[0];
         await vectorIndex(resolveModelsForRuntime().embed, !!cli.values.force, {
           maxDocsPerBatch,
           maxBatchBytes: maxBatchMb === undefined ? undefined : maxBatchMb * 1024 * 1024,

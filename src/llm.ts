@@ -90,8 +90,26 @@ export async function withNativeStdoutRedirectedToStderr<T>(fn: () => Promise<T>
 }
 
 import { homedir } from "os";
-import { dirname, join } from "path";
-import { accessSync, constants, existsSync, mkdirSync, statSync, unlinkSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from "fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "path";
+import {
+  accessSync,
+  closeSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "fs";
 import { createRequire } from "node:module";
 
 // =============================================================================
@@ -355,16 +373,21 @@ export type PullResult = {
 type HfRef = {
   repo: string;
   file: string;
+  branch: string;
 };
 
 function parseHfUri(model: string): HfRef | null {
   if (!model.startsWith("hf:")) return null;
   const without = model.slice(3);
-  const parts = without.split("/");
+  const hashIndex = without.indexOf("#");
+  const pathPart = hashIndex >= 0 ? without.slice(0, hashIndex) : without;
+  const branch = hashIndex >= 0 && without.slice(hashIndex + 1) ? without.slice(hashIndex + 1) : "main";
+  const parts = pathPart.split("/");
   if (parts.length < 3) return null;
   const repo = parts.slice(0, 2).join("/");
   const file = parts.slice(2).join("/");
-  return { repo, file };
+  if (!file) return null;
+  return { repo, file, branch };
 }
 
 const REMOTE_ETAG_TIMEOUT_MS = 10_000;
@@ -385,14 +408,14 @@ export function resolveHfEndpoint(env: Record<string, string | undefined> = proc
 
 async function getRemoteEtag(ref: HfRef): Promise<string | null> {
   const baseUrl = resolveHfEndpoint();
-  const url = `${baseUrl}/${ref.repo}/resolve/main/${ref.file}`;
+  const url = `${baseUrl}/${ref.repo}/resolve/${encodeURIComponent(ref.branch)}/${ref.file}`;
   try {
     const resp = await fetch(url, {
       method: "HEAD",
       signal: AbortSignal.timeout(REMOTE_ETAG_TIMEOUT_MS),
     });
     if (!resp.ok) return null;
-    const etag = resp.headers.get("etag");
+    const etag = resp.headers.get("etag")?.trim();
     return etag || null;
   } catch {
     return null;
@@ -404,7 +427,7 @@ const GGUF_MAGIC = [0x47, 0x47, 0x55, 0x46] as const;
 export type GgufFileInspection = {
   exists: boolean;
   valid: boolean;
-  kind: "missing" | "gguf" | "html" | "invalid";
+  kind: "missing" | "gguf" | "html" | "invalid" | "unreadable";
   sizeBytes?: number;
   magic?: string;
   details: string;
@@ -420,28 +443,54 @@ function printableMagic(header: Uint8Array): string {
   return /^[\x20-\x7e]{1,4}$/.test(text) ? text : `0x${hex}`;
 }
 
+function realOrResolvePath(targetPath: string): string {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return resolve(targetPath);
+  }
+}
+
+function isPathInsideDirectory(filePath: string, dirPath: string): boolean {
+  const realDir = realOrResolvePath(dirPath);
+  const realFile = realOrResolvePath(filePath);
+  const rel = relative(realDir, realFile);
+  if (rel === "" || isAbsolute(rel)) return false;
+  return !rel.split(/[/\\]/).includes("..");
+}
+
 /**
  * Inspect a potential GGUF model file without mutating it.
  * Used by doctor for early diagnostics and by runtime validation before load.
+ * Distinguishes transient read/permission I/O failures ("unreadable") from
+ * positively read corrupt/HTML files ("invalid" / "html").
  */
 export function inspectGgufFile(filePath: string): GgufFileInspection {
-  if (!existsSync(filePath)) {
-    return { exists: false, valid: false, kind: "missing", details: "file does not exist" };
-  }
-
-  let sizeBytes = 0;
+  let sizeBytes: number | undefined;
   try {
-    sizeBytes = statSync(filePath).size;
+    const stats = statSync(filePath);
+    if (!stats.isFile()) {
+      return {
+        exists: true,
+        valid: false,
+        kind: "unreadable",
+        details: "model path is not a regular file",
+      };
+    }
+
+    sizeBytes = stats.size;
     const fd = openSync(filePath, "r");
     const sniff = new Uint8Array(512);
+    let bytesRead = 0;
     try {
-      readSync(fd, sniff, 0, 512, 0);
+      bytesRead = readSync(fd, sniff, 0, 512, 0);
     } finally {
       closeSync(fd);
     }
 
-    const header = sniff.subarray(0, 4);
-    if (GGUF_MAGIC.every((byte, index) => header[index] === byte)) {
+    const readSlice = sniff.subarray(0, bytesRead);
+    const header = readSlice.subarray(0, Math.min(4, bytesRead));
+    if (bytesRead >= 4 && GGUF_MAGIC.every((byte, index) => header[index] === byte)) {
       return {
         exists: true,
         valid: true,
@@ -452,8 +501,8 @@ export function inspectGgufFile(filePath: string): GgufFileInspection {
       };
     }
 
-    const magic = printableMagic(header);
-    const text = new TextDecoder().decode(sniff).toLowerCase();
+    const magic = bytesRead > 0 ? printableMagic(header) : "empty";
+    const text = new TextDecoder().decode(readSlice).toLowerCase();
     const isHtml = text.includes("<!doctype") || text.includes("<html");
     if (isHtml) {
       return {
@@ -475,10 +524,14 @@ export function inspectGgufFile(filePath: string): GgufFileInspection {
       details: `not valid GGUF (expected magic "GGUF", got "${magic}", ${formatModelFileSize(sizeBytes)})`,
     };
   } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") {
+      return { exists: false, valid: false, kind: "missing", details: "file does not exist" };
+    }
     return {
       exists: true,
       valid: false,
-      kind: "invalid",
+      kind: "unreadable",
       sizeBytes,
       details: `cannot read model file: ${error instanceof Error ? error.message : String(error)}`,
     };
@@ -488,16 +541,34 @@ export function inspectGgufFile(filePath: string): GgufFileInspection {
 /**
  * Validate that a file is actually a GGUF model, not an HTML error page
  * from a proxy, firewall, or failed download.
+ * Never deletes unreadable files or files outside QMD's managed model cache.
  * Throws a descriptive error if the file is not valid GGUF.
  */
-function validateGgufFile(filePath: string, modelUri: string): void {
+function validateGgufFile(filePath: string, modelUri: string, cacheDir: string = MODEL_CACHE_DIR): void {
   const inspection = inspectGgufFile(filePath);
   if (!inspection.exists || inspection.valid) return; // let downstream handle missing files
 
-  // Remove the bad file so the next attempt re-downloads
-  try {
-    unlinkSync(filePath);
-  } catch { /* best effort */ }
+  if (inspection.kind === "unreadable") {
+    throw new Error(
+      `Model file could not be read (${inspection.details}).\n` +
+      `Model: ${modelUri}\n` +
+      `Path:  ${filePath}\n\n` +
+      `The file was not modified. Check file permissions or disk health and try again.`
+    );
+  }
+
+  // Only remove positively invalid files ("html" / "invalid") that reside inside
+  // QMD's managed cache directory; never unlink user-managed local model files.
+  let removed = false;
+  if (
+    (inspection.kind === "html" || inspection.kind === "invalid") &&
+    isPathInsideDirectory(filePath, cacheDir)
+  ) {
+    try {
+      unlinkSync(filePath);
+      removed = true;
+    } catch { /* best effort */ }
+  }
 
   if (inspection.kind === "html") {
     throw new Error(
@@ -517,7 +588,9 @@ function validateGgufFile(filePath: string, modelUri: string): void {
     `Model file is not valid GGUF (expected magic "GGUF", got "${inspection.magic ?? "unknown"}", file is ${formatModelFileSize(inspection.sizeBytes ?? 0)}).\n` +
     `Model: ${modelUri}\n` +
     `Path:  ${filePath}\n\n` +
-    `The file has been removed. Run the command again to re-download.`
+    (removed
+      ? `The file has been removed. Run the command again to re-download.`
+      : `The file was left untouched because it is outside the QMD model cache.`)
   );
 }
 
@@ -532,6 +605,173 @@ function resolveModelFileArgs(cacheDir: string, cli = false): { directory: strin
   return { directory: cacheDir, cli };
 }
 
+function modelFilenameForCache(model: string, hfRef: HfRef | null): string | undefined {
+  if (hfRef) {
+    return hfRef.file.split("/").pop();
+  }
+  if (/^https?:\/\//i.test(model)) {
+    try {
+      const name = new URL(model).pathname.split("/").pop();
+      if (name) return decodeURIComponent(name);
+    } catch {
+      // Fall through to path basename
+    }
+  }
+  return basename(model) || undefined;
+}
+
+const DEFAULT_HF_BRANCH = "main";
+const SPLIT_GGUF_PART_REGEX = /-\d{5}-of-\d{5}\.gguf$/;
+
+function sanitizeCacheSegment(segment: string): string {
+  // Matches node-llama-cpp's filenamify default "!" replacement for path-unsafe characters.
+  return segment.replace(/[<>:"/\\|?*]+/g, "!");
+}
+
+function stripGgufExtensionAndSplitSuffix(filename: string): string {
+  const splitMatch = filename.match(SPLIT_GGUF_PART_REGEX);
+  if (splitMatch) {
+    return filename.slice(0, filename.length - splitMatch[0].length);
+  }
+  return filename.slice(0, -".gguf".length);
+}
+
+function doesFilenameMatchExactModelName(filename: string, modelName: string): boolean {
+  if (!modelName.toLowerCase().endsWith("-gguf") || !filename.toLowerCase().endsWith(".gguf")) {
+    return false;
+  }
+  const modelPrefix = modelName.slice(0, -"-gguf".length).toLowerCase();
+  const baseName = filename.slice(0, -".gguf".length).toLowerCase();
+  if (baseName.startsWith(modelPrefix)) return true;
+  if (SPLIT_GGUF_PART_REGEX.test(filename)) {
+    return stripGgufExtensionAndSplitSuffix(filename).toLowerCase().startsWith(modelPrefix);
+  }
+  return false;
+}
+
+function doesFilenameMatchExactFolderName(filename: string, folderName: string): boolean {
+  if (!filename.toLowerCase().endsWith(".gguf")) return false;
+  const folderLower = folderName.toLowerCase();
+  if (filename.slice(0, -".gguf".length).toLowerCase() === folderLower) return true;
+  if (SPLIT_GGUF_PART_REGEX.test(filename)) {
+    return stripGgufExtensionAndSplitSuffix(filename).toLowerCase() === folderLower;
+  }
+  return false;
+}
+
+/**
+ * Compute the exact cache filename that node-llama-cpp writes for a HuggingFace
+ * URI (`hf:<user>/<repo>/<path/to/file.gguf>[#<branch>]`), matching
+ * `node-llama-cpp`'s `buildHuggingFaceFilePrefix` + `filename` convention.
+ */
+function buildExpectedHfCacheFilename(hfRef: HfRef): string | null {
+  const [user, repoName] = hfRef.repo.split("/");
+  const fileParts = hfRef.file.split("/").filter(Boolean);
+  const rawFilename = fileParts.at(-1);
+  if (!user || !repoName || !rawFilename) return null;
+
+  const filename = sanitizeCacheSegment(rawFilename);
+  let pathParts = fileParts.slice(0, -1);
+  const parts = ["hf", sanitizeCacheSegment(user)];
+  if (!doesFilenameMatchExactModelName(filename, repoName) || hfRef.branch !== DEFAULT_HF_BRANCH) {
+    parts.push(sanitizeCacheSegment(repoName));
+  }
+  if (hfRef.branch !== DEFAULT_HF_BRANCH) {
+    parts.push(sanitizeCacheSegment(hfRef.branch));
+  }
+  if (pathParts.length > 0) {
+    if (doesFilenameMatchExactFolderName(filename, pathParts.at(-1)!)) {
+      pathParts = pathParts.slice(0, -1);
+    }
+    if (pathParts.length > 0) {
+      parts.push(sanitizeCacheSegment(pathParts.join("__")));
+    }
+  }
+  return `${parts.join("_")}_${filename}`;
+}
+
+/**
+ * Strictly match cached GGUF artifacts belonging to a specific model URI.
+ * For HuggingFace URIs, matches only the exact `node-llama-cpp` cache filename
+ * for the requested repo, revision (`#branch`), and subpath — avoiding cross-branch
+ * matches, arbitrary intervening path segments, `.etag` sidecars, or temp/backup files.
+ */
+function matchesCachedModelFile(entryName: string, filename: string, hfRef: HfRef | null): boolean {
+  if (!filename || entryName.startsWith(".")) return false;
+  if (!hfRef) return entryName === filename;
+  const expected = buildExpectedHfCacheFilename(hfRef);
+  return expected !== null && entryName === expected;
+}
+
+/**
+ * Atomically promote one or more validated staged files into `cacheDir`.
+ * Existing regular target files are moved to temporary backup paths first; if
+ * any rename fails (e.g., partial multi-shard failure), every promoted file is
+ * removed and every backup is restored so the prior working model stays intact.
+ */
+function promoteStagedFiles(filesToPromote: string[], cacheDir: string): Set<string> {
+  const backupTag = `.qmd-bak-${process.pid}-${Date.now()}`;
+  const backups: Array<{ targetPath: string; backupPath: string }> = [];
+  const promoted: Array<{ stagedFile: string; targetPath: string }> = [];
+
+  try {
+    for (const stagedFile of filesToPromote) {
+      const targetPath = join(cacheDir, basename(stagedFile));
+      if (!existsSync(targetPath)) continue;
+      let isFileOrLink = false;
+      try {
+        const stats = lstatSync(targetPath);
+        isFileOrLink = stats.isFile() || stats.isSymbolicLink();
+      } catch {
+        isFileOrLink = false;
+      }
+      if (isFileOrLink) {
+        const backupPath = `${targetPath}${backupTag}`;
+        renameSync(targetPath, backupPath);
+        backups.push({ targetPath, backupPath });
+      }
+    }
+
+    for (const stagedFile of filesToPromote) {
+      const targetPath = join(cacheDir, basename(stagedFile));
+      renameSync(stagedFile, targetPath);
+      promoted.push({ stagedFile, targetPath });
+    }
+  } catch (error) {
+    for (let i = promoted.length - 1; i >= 0; i--) {
+      const entry = promoted[i]!;
+      try {
+        if (existsSync(entry.targetPath)) {
+          try {
+            renameSync(entry.targetPath, entry.stagedFile);
+          } catch {
+            unlinkSync(entry.targetPath);
+          }
+        }
+      } catch { /* best effort */ }
+    }
+    for (let i = backups.length - 1; i >= 0; i--) {
+      const entry = backups[i]!;
+      try {
+        if (existsSync(entry.backupPath)) {
+          renameSync(entry.backupPath, entry.targetPath);
+        }
+      } catch { /* best effort */ }
+    }
+    throw error;
+  }
+
+  for (const entry of backups) {
+    if (existsSync(entry.backupPath)) {
+      try {
+        unlinkSync(entry.backupPath);
+      } catch { /* best effort */ }
+    }
+  }
+
+  return new Set(promoted.map((entry) => entry.targetPath));
+}
+
 export async function pullModels(
   models: string[],
   options: { refresh?: boolean; cacheDir?: string; cli?: boolean } = {}
@@ -543,51 +783,136 @@ export async function pullModels(
 
   const results: PullResult[] = [];
   for (const model of models) {
-    let refreshed = false;
     const hfRef = parseHfUri(model);
-    const filename = model.split("/").pop();
+    const isRemoteUrl = /^https?:\/\//i.test(model);
+    const isRemote = hfRef !== null || isRemoteUrl;
+    const filename = modelFilenameForCache(model, hfRef);
+
+    // Local model paths are never deleted or staged-downloaded; just resolve and validate.
+    if (!isRemote) {
+      const { resolveModelFile } = await loadNodeLlamaCpp();
+      const path = await resolveModelFile(model, resolveModelFileArgs(cacheDir, options.cli === true));
+      validateGgufFile(path, model, cacheDir);
+      const sizeBytes = existsSync(path) ? statSync(path).size : 0;
+      results.push({ model, path, sizeBytes, refreshed: false });
+      continue;
+    }
+
     const entries = readdirSync(cacheDir, { withFileTypes: true });
-    const cached = filename
+    const matchedCached = filename
       ? entries
-          .filter((entry) => entry.isFile() && entry.name.includes(filename))
+          .filter((entry) => entry.isFile() && matchesCachedModelFile(entry.name, filename, hfRef))
           .map((entry) => join(cacheDir, entry.name))
       : [];
 
-    if (hfRef && filename) {
-      const etagPath = join(cacheDir, `${filename}.etag`);
-      const remoteEtag = await getRemoteEtag(hfRef);
-      const localEtag = existsSync(etagPath)
-        ? readFileSync(etagPath, "utf-8").trim()
-        : null;
-      const shouldRefresh =
-        options.refresh || !remoteEtag || remoteEtag !== localEtag || cached.length === 0;
+    const validCached: string[] = [];
+    const unreadableCached: string[] = [];
+    const corruptCached: string[] = [];
+    for (const candidate of matchedCached) {
+      const inspection = inspectGgufFile(candidate);
+      if (inspection.valid) validCached.push(candidate);
+      else if (inspection.kind === "unreadable") unreadableCached.push(candidate);
+      else if (inspection.kind === "html" || inspection.kind === "invalid") corruptCached.push(candidate);
+    }
 
-      if (shouldRefresh) {
-        for (const candidate of cached) {
-          if (existsSync(candidate)) unlinkSync(candidate);
+    if (validCached.length === 0 && unreadableCached.length > 0) {
+      validateGgufFile(unreadableCached[0]!, model, cacheDir);
+    }
+
+    const expectedHfCacheName = hfRef ? buildExpectedHfCacheFilename(hfRef) : null;
+    const etagPath = hfRef && filename
+      ? join(
+          cacheDir,
+          hfRef.branch === DEFAULT_HF_BRANCH && !hfRef.file.includes("/")
+            ? `${filename}.etag`
+            : `${expectedHfCacheName ?? filename}.etag`,
+        )
+      : null;
+    const remoteEtag = hfRef ? await getRemoteEtag(hfRef) : null;
+    const localEtag = etagPath && existsSync(etagPath)
+      ? readFileSync(etagPath, "utf-8").trim()
+      : null;
+
+    if (validCached.length > 0 && !options.refresh) {
+      // When remote ETag is unavailable (offline, 429, 5xx, missing header),
+      // treat freshness as unknown and preserve the valid cached model.
+      const keepExisting = !hfRef || remoteEtag === null || remoteEtag === localEtag;
+      if (keepExisting) {
+        const existingPath = validCached[0]!;
+        results.push({
+          model,
+          path: existingPath,
+          sizeBytes: statSync(existingPath).size,
+          refreshed: false,
+        });
+        continue;
+      }
+    }
+
+    // Download into a temporary staging directory inside cacheDir, validate the
+    // downloaded GGUF file(s), and only then atomically rename into cacheDir so
+    // any existing working model stays intact on network or validation failure.
+    const stagingDir = mkdtempSync(join(cacheDir, ".qmd-pull-"));
+    try {
+      const { resolveModelFile } = await loadNodeLlamaCpp();
+      const stagedPath = await resolveModelFile(model, resolveModelFileArgs(stagingDir, options.cli === true));
+
+      let finalPath = stagedPath;
+      if (isPathInsideDirectory(stagedPath, stagingDir)) {
+        const stagedEntries = readdirSync(stagingDir, { withFileTypes: true })
+          .filter((entry) => {
+            if (!entry.isFile()) return false;
+            const fullPath = join(stagingDir, entry.name);
+            return fullPath === stagedPath || entry.name.endsWith(".gguf");
+          })
+          .map((entry) => join(stagingDir, entry.name))
+          .sort();
+        const filesToPromote = stagedEntries.length > 0 ? stagedEntries : [stagedPath];
+
+        for (const stagedFile of filesToPromote) {
+          const inspection = inspectGgufFile(stagedFile);
+          if (!inspection.exists) {
+            throw new Error(`Model download did not produce a file at ${stagedFile} for ${model}`);
+          }
+          validateGgufFile(stagedFile, model, stagingDir);
         }
-        if (existsSync(etagPath)) unlinkSync(etagPath);
-        refreshed = cached.length > 0;
-      }
-    } else if (options.refresh && filename) {
-      for (const candidate of cached) {
-        if (existsSync(candidate)) unlinkSync(candidate);
-        refreshed = true;
-      }
-    }
 
-    const { resolveModelFile } = await loadNodeLlamaCpp();
-    const path = await resolveModelFile(model, resolveModelFileArgs(cacheDir, options.cli === true));
-    validateGgufFile(path, model);
-    const sizeBytes = existsSync(path) ? statSync(path).size : 0;
-    if (hfRef && filename) {
-      const remoteEtag = await getRemoteEtag(hfRef);
-      if (remoteEtag) {
-        const etagPath = join(cacheDir, `${filename}.etag`);
-        writeFileSync(etagPath, remoteEtag + "\n", "utf-8");
+        const promotedPaths = promoteStagedFiles(filesToPromote, cacheDir);
+        finalPath = join(cacheDir, basename(stagedPath));
+
+        // Remove stale or corrupt cached variants only after replacement succeeds.
+        for (const oldPath of [...validCached, ...corruptCached]) {
+          if (promotedPaths.has(oldPath)) continue;
+          if (existsSync(oldPath) && isPathInsideDirectory(oldPath, cacheDir)) {
+            try {
+              unlinkSync(oldPath);
+            } catch { /* best effort */ }
+          }
+        }
+      } else {
+        validateGgufFile(stagedPath, model, cacheDir);
       }
+
+      if (etagPath) {
+        if (remoteEtag) {
+          writeFileSync(etagPath, remoteEtag + "\n", "utf-8");
+        } else if (options.refresh && existsSync(etagPath)) {
+          try {
+            unlinkSync(etagPath);
+          } catch { /* best effort */ }
+        }
+      }
+
+      const sizeBytes = existsSync(finalPath) ? statSync(finalPath).size : 0;
+      results.push({
+        model,
+        path: finalPath,
+        sizeBytes,
+        refreshed: validCached.length > 0,
+      });
+    } finally {
+      rmSync(stagingDir, { recursive: true, force: true });
     }
-    results.push({ model, path, sizeBytes, refreshed });
   }
   return results;
 }
@@ -1145,7 +1470,7 @@ export class LlamaCpp implements LLM {
     // resolveModelFile handles HF URIs and downloads to the cache dir
     const { resolveModelFile } = await loadNodeLlamaCpp();
     const modelPath = await resolveModelFile(modelUri, resolveModelFileArgs(this.modelCacheDir));
-    validateGgufFile(modelPath, modelUri);
+    validateGgufFile(modelPath, modelUri, this.modelCacheDir);
     return modelPath;
   }
 

@@ -177,13 +177,17 @@ test("SDK discovery and search preserve the winning vector row and document occu
   const embed = vi.spyOn(llm!, "embed").mockResolvedValue({ embedding: [1, 0, 0], model });
   store.internal.ensureVecTable(3);
   const insertSpan = db.prepare(`INSERT INTO content_vectors
-    (hash, seq, pos, chunk_len, model, embed_fingerprint, embedded_at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    (hash, seq, pos, chunk_len, model, embed_fingerprint, total_chunks, embedded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
   const insertVector = db.prepare("INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)");
-  // The span does not identify the vector: the two rows share it but have different distances.
-  for (const [seq, pos, embedding] of [
-    [2, prefix.length, [-1, 0, 0]], [7, prefix.length, [1, 0, 0]], [8, repeatedPos, [0, 1, 0]],
-  ] as const) {
-    insertSpan.run(shared.hash, seq, pos, bestChunk.length, model, embedFingerprint, shared.modifiedAt);
+  // The span does not identify the vector: rows 1 and 2 share it but have different distances.
+  const syntheticChunks = [
+    [0, 0, prefix.length, [-1, 0, 0]],
+    [1, prefix.length, bestChunk.length, [-1, 0, 0]],
+    [2, prefix.length, bestChunk.length, [1, 0, 0]],
+    [3, repeatedPos, bestChunk.length, [0, 1, 0]],
+  ] as const;
+  for (const [seq, pos, chunkLen, embedding] of syntheticChunks) {
+    insertSpan.run(shared.hash, seq, pos, chunkLen, model, embedFingerprint, syntheticChunks.length, shared.modifiedAt);
     insertVector.run(`${shared.hash}_${seq}`, new Float32Array(embedding));
   }
 
@@ -191,7 +195,7 @@ test("SDK discovery and search preserve the winning vector row and document occu
   const collection = ["other", "docs"];
   const ref: PassageRef = {
     collection: "other", path: "nested/Alias.md", docHash: shared.hash,
-    chunkPos: prefix.length, chunkLen: bestChunk.length, seq: 7, embedFingerprint,
+    chunkPos: prefix.length, chunkLen: bestChunk.length, seq: 2, embedFingerprint,
   };
   const file = "qmd://other/nested/Alias.md";
   const displayPath = "other/nested/Alias.md";

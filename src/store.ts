@@ -17,12 +17,27 @@ import { decisionQuery } from "./query.js";
 import type { DecisionModelOptions } from "./decision-query.js";
 import picomatch from "picomatch";
 import { createHash } from "crypto";
-import { readFileSync, realpathSync, statSync, mkdirSync } from "node:fs";
+import { realpathSync, mkdirSync } from "node:fs";
 import { performance } from "node:perf_hooks";
-import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 // Note: node:path resolve is not imported — we export our own cross-platform resolve()
-import { glob } from "tinyglobby";
 import { qmdHomedir } from "./paths.js";
+import {
+  escapeLikePattern,
+  isDocid,
+  matchesContextPathPrefix,
+  normalizeContextPrefix,
+  normalizeDocid,
+  parseDocRef,
+} from "./docref.js";
+import {
+  reconcileCollection,
+  type ReindexProgress,
+  type ReindexResult,
+  type SourceUnavailable,
+  type SourceUnavailableReason,
+} from "./sync/reconcile.js";
+export { escapeLikePattern, isDocid, normalizeDocid };
+export type { ReindexProgress, ReindexResult, SourceUnavailable, SourceUnavailableReason };
 import {
   LlamaCpp,
   getDefaultLlamaCpp,
@@ -1731,41 +1746,10 @@ export type Store = {
 // Reindex & Embed — pure-logic functions for SDK and CLI
 // =============================================================================
 
-function fsErrorCode(err: unknown): string {
-  if (err && typeof err === "object" && "code" in err) {
-    const code = (err as { code: unknown }).code;
-    if (typeof code === "string" && code.length > 0) return code;
-  }
-  return "ERROR";
-}
-
-export type ReindexProgress = {
-  file: string;
-  current: number;
-  total: number;
-};
-
-type ReindexSkippedFile = {
-  file: string;
-  code: string;
-};
-
-export type ReindexResult = {
-  indexed: number;
-  updated: number;
-  unchanged: number;
-  removed: number;
-  orphanedCleaned: number;
-  skipped: number;
-  skippedFiles: ReindexSkippedFile[];
-};
-
-/** Upper bound on files written per reindex transaction, independent of yield cadence. */
-const MAX_REINDEX_WRITE_GROUP = 64;
-
 /**
  * Re-index a single collection by scanning the filesystem and updating the database.
  * Pure function — no console output, no db lifecycle management.
+ * Delegates to the unified CollectionReconciler in src/sync/reconcile.ts.
  */
 export async function reindexCollection(
   store: Store,
@@ -1779,163 +1763,33 @@ export async function reindexCollection(
     yieldEveryFiles?: number;
   }
 ): Promise<ReindexResult> {
-  const db = store.db;
-  const initialCollection = getStoreCollection(db, collectionName);
-  if (initialCollection?.projected) {
-    return { indexed: 0, updated: 0, unchanged: 0, removed: 0, orphanedCleaned: 0, skipped: 0, skippedFiles: [] };
-  }
-  const now = new Date().toISOString();
-  const excludeDirs = ["node_modules", ".git", ".cache", "vendor", "dist", "build"];
-
-  const allIgnore = [
-    ...excludeDirs.map(d => `**/${d}/**`),
-    ...(options?.ignorePatterns || []),
-  ];
-  const allFiles: string[] = await glob(splitGlobMask(globPattern), {
-    cwd: collectionPath,
-    expandDirectories: false,
-    onlyFiles: true,
-    followSymbolicLinks: false,
-    dot: false,
-    ignore: allIgnore,
-  });
-  // Filter hidden files/folders
-  const files = allFiles.filter(file => {
-    const parts = file.split("/");
-    return !parts.some(part => part.startsWith("."));
-  });
-
-  const total = files.length;
-  const rawYieldEvery = options?.yieldEveryFiles;
-  const yieldEvery = rawYieldEvery === undefined ? 8 : (Number.isFinite(rawYieldEvery) ? Math.max(0, Math.floor(rawYieldEvery)) : 8);
-  let indexed = 0, updated = 0, unchanged = 0, processed = 0;
-  const skippedFiles: ReindexSkippedFile[] = [];
-  const seenPaths = new Set<string>();
-  // Literal paths of every file in this scan. Passed to the legacy-path
-  // migration so it never adopts a row that still belongs to a live file.
-  const livePaths = new Set(files.map(f => normalizePathSeparators(f)));
-
-  type ReadFile =
-    | { relativeFile: string; skipped: true }
-    | { relativeFile: string; empty: true }
-    | {
-      relativeFile: string; path: string; content: string; hash: string; title: string;
-      createdAt: string; modifiedAt: string;
-    };
-  // Writes commit in bounded groups so a large yield cadence never buffers
-  // thousands of files in one write transaction; groups never straddle a yield.
-  const groupSize = yieldEvery > 0 ? Math.min(yieldEvery, MAX_REINDEX_WRITE_GROUP) : 8;
-  let nextYieldAt = yieldEvery;
-  for (let groupStart = 0; groupStart < files.length;) {
-    if (yieldEvery > 0 && groupStart >= nextYieldAt) {
-      await yieldToEventLoop();
-      nextYieldAt = groupStart + yieldEvery;
-    }
-    const groupEnd = Math.min(files.length, groupStart + groupSize, yieldEvery > 0 ? nextYieldAt : Infinity);
-
-    // Read, stat and hash outside SQLite, then apply the group's writes in one transaction.
-    const group: ReadFile[] = [];
-    for (const relativeFile of files.slice(groupStart, groupEnd)) {
-      const filepath = getRealPath(resolve(collectionPath, relativeFile));
-      // Store the literal relative path so the filesystem path can always be
-      // reconstructed as: resolve(collection.path, storedPath).
-      // handelize() is NOT applied at index time — it is display-only.
-      const path = normalizePathSeparators(relativeFile);
-      // Glob `../` segments, absolute patterns, and file symlinks can resolve
-      // outside the collection root. Do not ingest those files, and do not mark
-      // them seen so a previous escaped row is deactivated on this pass.
-      if (!isPathInsideDir(collectionPath, filepath)) {
-        skippedFiles.push({ file: relativeFile, code: "OUTSIDE_COLLECTION" });
-        group.push({ relativeFile, skipped: true });
-        continue;
-      }
-      let content: string;
-      try {
-        content = readFileSync(filepath, "utf-8");
-      } catch (err) {
-        // Skip files that can't be read (ETIMEDOUT on APFS compressed files,
-        // EAGAIN on iCloud evicted files, EACCES, etc.) instead of aborting
-        // the rest of the collection (#460). A previously indexed row stays seen.
-        seenPaths.add(path);
-        skippedFiles.push({ file: relativeFile, code: fsErrorCode(err) });
-        group.push({ relativeFile, skipped: true });
-        continue;
-      }
-      content = normalizeContentForIndex(content, relativeFile);
-      if (!content.trim()) {
-        group.push({ relativeFile, empty: true });
-        continue;
-      }
-      // A file removed after the read keeps its content; only its timestamps fall back.
-      let stat: ReturnType<typeof statSync> | undefined;
-      try {
-        stat = statSync(filepath);
-      } catch {
-        stat = undefined;
-      }
-      group.push({
-        relativeFile, path, content,
-        hash: await hashContent(content), title: extractTitle(content, relativeFile),
-        createdAt: stat ? new Date(stat.birthtime).toISOString() : now,
-        modifiedAt: stat ? new Date(stat.mtime).toISOString() : now,
-      });
-    }
-
-    const live = getStoreCollection(db, collectionName);
-    if ((initialCollection && !live) || live?.projected) {
-      return { indexed, updated, unchanged, removed: 0, orphanedCleaned: 0, skipped: skippedFiles.length, skippedFiles };
-    }
-    db.transaction(() => {
-      for (const file of group) {
-        if ("skipped" in file || "empty" in file) continue;
-        const { path, content, hash, title, createdAt, modifiedAt } = file;
-        seenPaths.add(path);
-        const existing = findOrMigrateLegacyDocument(db, collectionName, path, livePaths);
-        if (existing) {
-          if (existing.hash === hash) {
-            if (existing.title !== title) {
-              updateDocumentTitle(db, existing.id, title, now);
-              updated++;
-            } else {
-              unchanged++;
-            }
-          } else {
-            insertContent(db, hash, content, now);
-            updateDocument(db, existing.id, title, hash, modifiedAt);
-            bumpCollectionGeneration(db, collectionName, now);
-            updated++;
-          }
-        } else {
-          indexed++;
-          insertContent(db, hash, content, now);
-          insertDocument(db, collectionName, path, title, hash, createdAt, modifiedAt);
-          bumpCollectionGeneration(db, collectionName, now);
-        }
-      }
-    }).immediate();
-
-    for (const file of group) {
-      processed++;
-      if ("empty" in file) continue;
-      options?.onProgress?.({ file: file.relativeFile, current: processed, total });
-    }
-    groupStart = groupEnd;
-  }
-
-  // Deactivate documents that no longer exist
-  const allActive = getActiveDocumentPaths(db, collectionName);
-  let removed = 0;
-  for (const path of allActive) {
-    if (!seenPaths.has(path)) {
-      deactivateDocument(db, collectionName, path);
-      removed++;
-    }
-  }
-
-  const orphanedCleaned = cleanupOrphanedContent(db);
-  if (removed) bumpCollectionGeneration(db, collectionName, now);
-
-  return { indexed, updated, unchanged, removed, orphanedCleaned, skipped: skippedFiles.length, skippedFiles };
+  return reconcileCollection(
+    {
+      db: store.db,
+      splitGlobMask,
+      getStoreCollection,
+      getRealPath,
+      resolvePath: resolve,
+      normalizePathSeparators,
+      isPathInsideDir,
+      normalizeContentForIndex,
+      hashContent,
+      extractTitle,
+      findOrMigrateLegacyDocument,
+      updateDocumentTitle,
+      insertContent,
+      updateDocument,
+      insertDocument,
+      bumpCollectionGeneration,
+      getActiveDocumentPaths,
+      deactivateDocument,
+      cleanupOrphanedContent,
+    },
+    collectionPath,
+    globPattern,
+    collectionName,
+    options,
+  );
 }
 
 type EmbedFailure = {
@@ -2117,11 +1971,204 @@ function withLazyContentVectorMigration<T>(db: Database, operation: () => T): T 
   }
 }
 
-/** Stored source spans; older indexes repair their columns only when first read. */
-export function getStoredChunkSpans(db: Database, hash: string): { pos: number; chunk_len: number }[] {
-  return withLazyContentVectorMigration(db, () => db.prepare(
-    "SELECT pos, chunk_len FROM content_vectors WHERE hash = ? ORDER BY pos, seq",
-  ).all<{ pos: number; chunk_len: number }>(hash));
+/**
+ * Stored source spans for lexical chunk selection (A1).
+ *
+ * Only returns a complete, contiguous (`seq = 0..N-1`) span set for a single
+ * `(model, embed_fingerprint)` group where every span has valid bounds
+ * (`pos >= 0`, `chunk_len > 0`, `pos + chunk_len <= doc.length`), `rows.length`
+ * satisfies `total_chunks`, and (for non-semantic spans when `doc` is supplied)
+ * the spans cover the document body without truncated tails or gaps.
+ * Interrupted or partial embeds return `[]` so callers fall back to deterministic chunking.
+ */
+export function getStoredChunkSpans(
+  db: Database,
+  hash: string,
+  options?: { model?: string; fingerprint?: string; doc?: string },
+): { pos: number; chunk_len: number }[] {
+  return withLazyContentVectorMigration(db, () => {
+    type SpanRow = {
+      seq: number;
+      pos: number;
+      chunk_len: number;
+      total_chunks: number;
+      model: string;
+      embed_fingerprint: string;
+    };
+    const allRows = db.prepare(
+      "SELECT seq, pos, chunk_len, total_chunks, model, embed_fingerprint FROM content_vectors WHERE hash = ? ORDER BY seq",
+    ).all<SpanRow>(hash);
+    if (allRows.length === 0) return [];
+
+    // Prefer the current (model, fingerprint) group when available; otherwise
+    // only accept a single unambiguous (model, fingerprint) group.
+    let rows = allRows;
+    if (options?.model !== undefined && options?.fingerprint !== undefined) {
+      const matching = allRows.filter(
+        r => r.model === options.model && r.embed_fingerprint === options.fingerprint,
+      );
+      if (matching.length > 0) {
+        rows = matching;
+      }
+    }
+    const firstModel = rows[0]!.model;
+    const firstFingerprint = rows[0]!.embed_fingerprint;
+    if (rows.some(r => r.model !== firstModel || r.embed_fingerprint !== firstFingerprint)) {
+      return [];
+    }
+
+    // Verify contiguous seq = 0..N-1 and completeness against total_chunks.
+    let maxTotalChunks = 0;
+    let explicitTotalChunks: number | null = null;
+    const docLength = options?.doc?.length;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
+      if (row.seq !== i) return [];
+      if (!Number.isInteger(row.total_chunks) || row.total_chunks < 1) return [];
+      if (row.total_chunks > 1) {
+        if (explicitTotalChunks !== null && explicitTotalChunks !== row.total_chunks) return [];
+        explicitTotalChunks = row.total_chunks;
+      }
+      if (row.total_chunks > maxTotalChunks) maxTotalChunks = row.total_chunks;
+      if (row.pos < 0 || row.chunk_len <= 0) return [];
+      if (docLength !== undefined && row.pos + row.chunk_len > docLength) return [];
+    }
+    if (rows.length < maxTotalChunks) return [];
+    if (explicitTotalChunks !== null && rows.length !== explicitTotalChunks) return [];
+
+    const ordered = rows
+      .map(r => ({ pos: r.pos, chunk_len: r.chunk_len }))
+      .sort((a, b) => a.pos - b.pos);
+
+    // For non-semantic chunking, verify the spans cover the document without
+    // non-whitespace gaps or an uncovered tail (catches partial embeds even when
+    // total_chunks defaulted to 1).
+    if (options?.doc !== undefined) {
+      const isSemantic = firstFingerprint !== ""
+        && firstFingerprint === getEmbeddingFingerprint(firstModel, "semantic");
+      if (!isSemantic) {
+        let coveredEnd = 0;
+        for (const span of ordered) {
+          if (span.pos > coveredEnd && options.doc.slice(coveredEnd, span.pos).trim().length > 0) {
+            return [];
+          }
+          const spanEnd = span.pos + span.chunk_len;
+          if (spanEnd > coveredEnd) coveredEnd = spanEnd;
+        }
+        if (options.doc.slice(coveredEnd).trim().length > 0) {
+          return [];
+        }
+      }
+    }
+
+    return ordered;
+  });
+}
+
+function isHashSharedWithOtherCollection(db: Database, hash: string, collection: string): boolean {
+  return db.prepare(`
+    SELECT 1 FROM documents
+    WHERE hash = ? AND active = 1 AND collection != ?
+    LIMIT 1
+  `).get(hash, collection) != null;
+}
+
+function hasEmbeddingVectorsFor(db: Database, hash: string, model: string, fingerprint: string): boolean {
+  return withLazyContentVectorMigration(db, () => db.prepare(`
+    SELECT 1 FROM content_vectors
+    WHERE hash = ? AND model = ? AND embed_fingerprint = ?
+    LIMIT 1
+  `).get(hash, model, fingerprint) != null);
+}
+
+type ScopedHashProtection = {
+  collection: string;
+  activeModel: string;
+  activeFingerprint: string;
+};
+
+/**
+ * A5: Protect a shared hash during a scoped embed ONLY when the scoped run
+ * targets a non-active custom model/fingerprint override AND another active
+ * collection currently holds live vectors for the store's active model/fingerprint.
+ * When the store's active model/strategy itself upgraded, stale shared hashes
+ * MUST migrate so per-collection embed loops converge to 0 pending.
+ */
+function shouldProtectSharedHash(
+  db: Database,
+  hash: string,
+  targetModel: string,
+  targetFingerprint: string,
+  protection?: ScopedHashProtection,
+): boolean {
+  if (!protection) return false;
+  if (targetModel === protection.activeModel && targetFingerprint === protection.activeFingerprint) {
+    return false;
+  }
+  return isHashSharedWithOtherCollection(db, hash, protection.collection)
+    && hasEmbeddingVectorsFor(db, hash, protection.activeModel, protection.activeFingerprint);
+}
+
+function getForcedEmbeddingDocs(
+  db: Database,
+  collection?: string,
+  model: string = DEFAULT_EMBED_MODEL,
+  chunkStrategy: ChunkStrategy = getEmbeddingChunkStrategy(db),
+): PendingEmbeddingDoc[] {
+  const fingerprint = getEmbeddingFingerprint(model, chunkStrategy);
+  return withLazyContentVectorMigration(db, () => {
+    if (!collection) {
+      return db.prepare(`
+        SELECT d.hash, MIN(d.path) as path, length(CAST(c.doc AS BLOB)) as bytes
+        FROM documents d
+        JOIN content c ON d.hash = c.hash
+        WHERE d.active = 1
+        GROUP BY d.hash
+        ORDER BY MIN(d.path)
+      `).all() as PendingEmbeddingDoc[];
+    }
+    // Mirror clearAllEmbeddings(db, collection): exclusive hashes are always
+    // re-embedded on force; shared hashes are only included if pending.
+    return db.prepare(`
+      SELECT d.hash, MIN(d.path) as path, length(CAST(c.doc AS BLOB)) as bytes
+      FROM documents d
+      JOIN content c ON d.hash = c.hash
+      LEFT JOIN (
+        SELECT hash, COUNT(*) AS chunk_count, MAX(total_chunks) AS expected_chunks
+        FROM content_vectors
+        WHERE model = ? AND embed_fingerprint = ?
+        GROUP BY hash, model, embed_fingerprint
+      ) v ON d.hash = v.hash
+      LEFT JOIN content_embedding_empty e ON e.hash = d.hash AND e.model = ? AND e.embed_fingerprint = ?
+      WHERE d.active = 1
+        AND d.collection = ?
+        AND (
+          NOT EXISTS (
+            SELECT 1 FROM documents d2
+            WHERE d2.hash = d.hash AND d2.active = 1 AND d2.collection != d.collection
+          )
+          OR (e.hash IS NULL AND (v.hash IS NULL OR v.chunk_count < v.expected_chunks))
+        )
+      GROUP BY d.hash
+      ORDER BY MIN(d.path)
+    `).all(model, fingerprint, model, fingerprint, collection) as PendingEmbeddingDoc[];
+  });
+}
+
+function hasVectorsOutsideScopedClear(db: Database, collection: string): boolean {
+  return withLazyContentVectorMigration(db, () => db.prepare(`
+    SELECT 1 FROM content_vectors cv
+    WHERE cv.hash NOT IN (
+      SELECT DISTINCT d.hash
+      FROM documents d
+      WHERE d.collection = ? AND d.active = 1
+        AND NOT EXISTS (
+          SELECT 1 FROM documents d2
+          WHERE d2.hash = d.hash AND d2.active = 1 AND d2.collection != d.collection
+        )
+    )
+    LIMIT 1
+  `).get(collection) != null);
 }
 
 function getPendingEmbeddingDocs(
@@ -2216,25 +2263,39 @@ export async function generateEmbeddings(
   signal?.throwIfAborted();
   const db = store.db;
   const llm = getLlm(store);
-  const model = options?.model ?? llm.embedModelName ?? DEFAULT_EMBED_MODEL;
+  const activeModel = llm.embedModelName ?? DEFAULT_EMBED_MODEL;
+  const model = options?.model ?? activeModel;
   const storedChunkStrategy = getEmbeddingChunkStrategy(db);
   const chunkStrategy = options?.chunkStrategy ?? storedChunkStrategy;
   if (options?.collection && options.chunkStrategy && options.chunkStrategy !== storedChunkStrategy) {
     throw new Error("Changing chunk strategy requires embedding the full index; omit --collection");
   }
-  setEmbeddingChunkStrategy(db, chunkStrategy);
-  const fingerprint = getEmbeddingFingerprint(model, chunkStrategy);
-  const now = new Date().toISOString();
+  // #2: Validate all options BEFORE persisting chunk strategy or mutating embeddings.
   const { maxDocsPerBatch, maxBatchBytes } = resolveEmbedOptions(options);
+  const fingerprint = getEmbeddingFingerprint(model, chunkStrategy);
+  const activeFingerprint = getEmbeddingFingerprint(activeModel, chunkStrategy);
+  const scopedProtection: ScopedHashProtection | undefined = options?.collection
+    ? { collection: options.collection, activeModel, activeFingerprint }
+    : undefined;
+  const now = new Date().toISOString();
   const encoder = new TextEncoder();
 
-  if (options?.force) {
-    clearAllEmbeddings(db, options?.collection);
+  // #2: Defer both clearAllEmbeddings (force) and setEmbeddingChunkStrategy until
+  // after vector dimension validation succeeds against the first embedded chunk.
+  let docsToEmbed = options?.force
+    ? getForcedEmbeddingDocs(db, options?.collection, model, chunkStrategy)
+    : getPendingEmbeddingDocs(db, options?.collection, model, chunkStrategy);
+  if (scopedProtection) {
+    docsToEmbed = docsToEmbed.filter(doc => !shouldProtectSharedHash(
+      db, doc.hash, model, fingerprint, scopedProtection,
+    ));
   }
 
-  const docsToEmbed = getPendingEmbeddingDocs(db, options?.collection, model, chunkStrategy);
-
   if (docsToEmbed.length === 0) {
+    if (options?.force) {
+      clearAllEmbeddings(db, options?.collection);
+    }
+    setEmbeddingChunkStrategy(db, chunkStrategy);
     return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
   }
   const totalBytes = docsToEmbed.reduce((sum, doc) => sum + Math.max(0, doc.bytes), 0);
@@ -2251,7 +2312,23 @@ export async function generateEmbeddings(
     let bytesProcessed = 0;
     let totalChunks = 0;
     let vectorTableInitialized = false;
+    let forceClearPending = Boolean(options?.force);
+    let strategyPersisted = chunkStrategy === storedChunkStrategy;
+    let exitedEarlyOnInvalidSession = false;
+    const deferredEmptyHashes = new Set<string>();
     const BATCH_SIZE = 32;
+    const flushPreparedHashes = (prepared: Iterable<string>, empty: Iterable<string>) => {
+      for (const hash of prepared) {
+        removeStaleEmbeddingChunks(db, hash, model, fingerprint, scopedProtection);
+        db.prepare("DELETE FROM content_embedding_empty WHERE hash = ? AND model = ?").run(hash, model);
+      }
+      for (const hash of empty) {
+        db.prepare(`
+          INSERT INTO content_embedding_empty (hash, model, embed_fingerprint)
+          SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM documents WHERE hash = ? AND active = 1)
+        `).run(hash, model, fingerprint, hash);
+      }
+    };
     const RETRY_AFTER_SUCCESSFUL_CHUNKS = 64;
     const MAX_RETRY_ATTEMPTS = 3;
     const failures = new Map<string, EmbedFailure>();
@@ -2338,6 +2415,7 @@ export async function generateEmbeddings(
       signal?.throwIfAborted();
       // Abort early if session has been invalidated
       if (!session.isValid) {
+        exitedEarlyOnInvalidSession = true;
         console.warn(`⚠ Session expired — skipping remaining document batches`);
         break;
       }
@@ -2345,6 +2423,8 @@ export async function generateEmbeddings(
       const batchDocs = getEmbeddingDocsForBatch(db, batchMeta);
       const batchChunks: ChunkItem[] = [];
       const expectedChunksByHash = new Map<string, number>();
+      const preparedDocHashes: string[] = [];
+      const emptyDocHashes: string[] = [];
       const batchBytes = batchMeta.reduce((sum, doc) => sum + Math.max(0, doc.bytes), 0);
 
       for (const doc of batchDocs) {
@@ -2390,13 +2470,9 @@ export async function generateEmbeddings(
         if (session.signal.aborted) {
           throw new Error("Embedding aborted before writing chunks");
         }
-        removeStaleEmbeddingChunks(db, doc.hash, model, fingerprint);
-        db.prepare("DELETE FROM content_embedding_empty WHERE hash = ? AND model = ?").run(doc.hash, model);
+        preparedDocHashes.push(doc.hash);
         if (chunks.length === 0) {
-          db.prepare(`
-            INSERT INTO content_embedding_empty (hash, model, embed_fingerprint)
-            SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM documents WHERE hash = ? AND active = 1)
-          `).run(doc.hash, model, fingerprint, doc.hash);
+          emptyDocHashes.push(doc.hash);
         }
 
         for (let seq = 0; seq < chunks.length; seq++) {
@@ -2418,13 +2494,9 @@ export async function generateEmbeddings(
 
       totalChunks += batchChunks.length;
 
-      if (batchChunks.length === 0) {
-        bytesProcessed += batchBytes;
-        options?.onProgress?.({ chunksEmbedded, totalChunks, bytesProcessed, totalBytes, errors: activeErrorCount(), failures: failureList() });
-        continue;
-      }
-
-      if (!vectorTableInitialized) {
+      // #2: Verify vector table & dimension compatibility BEFORE clearing vectors,
+      // persisting a new chunkStrategy, deleting stale vectors, or writing empty markers.
+      if (!vectorTableInitialized && batchChunks.length > 0) {
         const firstChunk = batchChunks[0]!;
         const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title, embedModelUri);
         const firstResult = await session.embed(firstText, { model });
@@ -2432,9 +2504,46 @@ export async function generateEmbeddings(
         if (!firstResult) {
           throw new Error("Failed to get embedding dimensions from first chunk");
         }
-        store.ensureVecTable(firstResult.embedding.length);
+        const dims = firstResult.embedding.length;
+        if (forceClearPending) {
+          if (options?.collection && hasVectorsOutsideScopedClear(db, options.collection)) {
+            // Other collections keep vectors_vec alive; validate dimensions BEFORE clearing.
+            store.ensureVecTable(dims);
+            clearAllEmbeddings(db, options.collection);
+          } else {
+            // Unscoped force (or sole collection) drops and recreates vectors_vec for the new dims.
+            clearAllEmbeddings(db, options?.collection);
+            store.ensureVecTable(dims);
+          }
+          forceClearPending = false;
+        } else {
+          store.ensureVecTable(dims);
+        }
         vectorTableInitialized = true;
+        if (!strategyPersisted) {
+          setEmbeddingChunkStrategy(db, chunkStrategy);
+          strategyPersisted = true;
+        }
+        if (deferredEmptyHashes.size > 0) {
+          flushPreparedHashes(deferredEmptyHashes, deferredEmptyHashes);
+          deferredEmptyHashes.clear();
+        }
       }
+
+      if (batchChunks.length === 0) {
+        if (!vectorTableInitialized || forceClearPending) {
+          // Buffer zero-chunk docs until dimension validation and any pending force clear finish.
+          for (const hash of emptyDocHashes) deferredEmptyHashes.add(hash);
+        } else {
+          flushPreparedHashes(preparedDocHashes, emptyDocHashes);
+        }
+        bytesProcessed += batchBytes;
+        options?.onProgress?.({ chunksEmbedded, totalChunks, bytesProcessed, totalBytes, errors: activeErrorCount(), failures: failureList() });
+        continue;
+      }
+
+      // Clean stale vectors and empty markers only after dimension compatibility is verified.
+      flushPreparedHashes(preparedDocHashes, emptyDocHashes);
 
       const totalBatchChunkBytes = batchChunks.reduce((sum, chunk) => sum + chunk.bytes, 0);
       let batchChunkBytesProcessed = 0;
@@ -2523,6 +2632,23 @@ export async function generateEmbeddings(
 
       bytesProcessed += batchBytes;
       options?.onProgress?.({ chunksEmbedded, totalChunks, bytesProcessed, totalBytes, errors: activeErrorCount(), failures: failureList() });
+    }
+
+    // Only flush trailing force-clear, strategy persistence, and buffered zero-chunk
+    // empty markers when the loop completed normally (not on early session expiry or abort).
+    if (!exitedEarlyOnInvalidSession && !signal?.aborted) {
+      if (forceClearPending) {
+        clearAllEmbeddings(db, options?.collection);
+        forceClearPending = false;
+      }
+      if (!strategyPersisted) {
+        setEmbeddingChunkStrategy(db, chunkStrategy);
+        strategyPersisted = true;
+      }
+      if (deferredEmptyHashes.size > 0) {
+        flushPreparedHashes(deferredEmptyHashes, deferredEmptyHashes);
+        deferredEmptyHashes.clear();
+      }
     }
 
     return { chunksEmbedded, errors: activeErrorCount(), failures: failureList() };
@@ -2802,7 +2928,13 @@ export type DocumentExcludedByIgnore = {
   rule: string;
 };
 
-export type DocumentLookupError = DocumentNotFound | DocumentExcludedByIgnore;
+export type DocumentAmbiguous = {
+  error: "ambiguous";
+  query: string;
+  candidates: string[];
+};
+
+export type DocumentLookupError = DocumentNotFound | DocumentExcludedByIgnore | DocumentAmbiguous;
 
 /**
  * Result from multi-get operations
@@ -2836,9 +2968,14 @@ export type IndexStatus = {
 // Index health
 // =============================================================================
 
-export function getHashesNeedingEmbedding(db: Database, collection?: string, model: string = DEFAULT_EMBED_MODEL): number {
+export function getHashesNeedingEmbedding(
+  db: Database,
+  collection?: string,
+  model: string = DEFAULT_EMBED_MODEL,
+  chunkStrategy: ChunkStrategy = getEmbeddingChunkStrategy(db),
+): number {
   const collectionFilter = collection ? `AND d.collection = ?` : ``;
-  const fingerprint = getEmbeddingFingerprint(model, getEmbeddingChunkStrategy(db));
+  const fingerprint = getEmbeddingFingerprint(model, chunkStrategy);
   return withLazyContentVectorMigration(db, () => {
     const stmt = db.prepare(`
       SELECT COUNT(DISTINCT d.hash) as count
@@ -3453,7 +3590,7 @@ export function findOrMigrateLegacyDocument(
 /**
  * Update the title and modified_at timestamp for a document.
  */
-export function updateDocumentTitle(
+function updateDocumentTitle(
   db: Database,
   documentId: number,
   title: string,
@@ -3468,7 +3605,7 @@ export function updateDocumentTitle(
  * Update an existing document's hash, title, and modified_at timestamp.
  * Used when content changes but the file path stays the same.
  */
-export function updateDocument(
+function updateDocument(
   db: Database,
   documentId: number,
   title: string,
@@ -3491,7 +3628,7 @@ export function deactivateDocument(db: Database, collectionName: string, path: s
 /**
  * Get all active document paths for a collection.
  */
-export function getActiveDocumentPaths(db: Database, collectionName: string): string[] {
+function getActiveDocumentPaths(db: Database, collectionName: string): string[] {
   const rows = db.prepare(`
     SELECT path FROM documents WHERE collection = ? AND active = 1
   `).all(collectionName) as { path: string }[];
@@ -3728,60 +3865,64 @@ function levenshtein(a: string, b: string): number {
   return dp[m]![n]!;
 }
 
-/**
- * Normalize a docid input by stripping surrounding quotes and leading #.
- * Handles: "#abc123", 'abc123', "abc123", #abc123, abc123
- * Returns the bare hex string.
- */
-export function normalizeDocid(docid: string): string {
-  let normalized = docid.trim();
-
-  // Strip surrounding quotes (single or double)
-  if ((normalized.startsWith('"') && normalized.endsWith('"')) ||
-      (normalized.startsWith("'") && normalized.endsWith("'"))) {
-    normalized = normalized.slice(1, -1);
-  }
-
-  // Strip leading # if present
-  if (normalized.startsWith('#')) {
-    normalized = normalized.slice(1);
-  }
-
-  return normalized;
-}
+type DocidLookupResult =
+  | { status: "found"; filepath: string; hash: string }
+  | { status: "ambiguous"; candidates: string[] }
+  | { status: "not_found" };
 
 /**
- * Check if a string looks like a docid reference.
- * Accepts: #abc123, abc123, "#abc123", "abc123", '#abc123', 'abc123'
- * Returns true if the normalized form is a valid hex string of 6+ chars.
+ * Look up a document by its short docid (prefix of content hash).
+ * Checks up to 2 distinct active hashes so hash prefix collisions are reported
+ * as ambiguous rather than returning an arbitrary first match (#4).
+ * Multiple active paths sharing the exact same full hash are valid aliases.
  */
-export function isDocid(input: string): boolean {
-  const normalized = normalizeDocid(input);
-  // Must be at least 6 hex characters
-  return normalized.length >= 6 && /^[a-f0-9]+$/i.test(normalized);
+function lookupDocid(db: Database, docid: string): DocidLookupResult {
+  const shortHash = normalizeDocid(docid);
+  if (shortHash.length < 1) return { status: "not_found" };
+
+  const pattern = `${escapeLikePattern(shortHash)}%`;
+  const distinctHashes = db.prepare(`
+    SELECT DISTINCT d.hash
+    FROM documents d
+    WHERE d.hash LIKE ? ESCAPE '#' AND d.active = 1
+    ORDER BY d.hash
+    LIMIT 2
+  `).all<{ hash: string }>(pattern);
+
+  if (distinctHashes.length === 0) return { status: "not_found" };
+
+  if (distinctHashes.length > 1) {
+    const candidates = db.prepare(`
+      SELECT 'qmd://' || d.collection || '/' || d.path as filepath
+      FROM documents d
+      WHERE d.hash LIKE ? ESCAPE '#' AND d.active = 1
+      ORDER BY d.collection, d.path
+      LIMIT 10
+    `).all<{ filepath: string }>(pattern).map(r => r.filepath);
+    return { status: "ambiguous", candidates };
+  }
+
+  const hash = distinctHashes[0]!.hash;
+  const doc = db.prepare(`
+    SELECT 'qmd://' || d.collection || '/' || d.path as filepath, d.hash
+    FROM documents d
+    WHERE d.hash = ? AND d.active = 1
+    ORDER BY d.collection, d.path
+    LIMIT 1
+  `).get<{ filepath: string; hash: string }>(hash);
+
+  return doc ? { status: "found", filepath: doc.filepath, hash: doc.hash } : { status: "not_found" };
 }
 
 /**
  * Find a document by its short docid (first 6 characters of hash).
- * Returns the document's virtual path if found, null otherwise.
- * If multiple documents match the same short hash (collision), returns the first one.
+ * Returns the document's virtual path if unambiguously found, null otherwise.
  *
  * Accepts lenient input: #abc123, abc123, "#abc123", "abc123"
  */
 function findDocumentByDocid(db: Database, docid: string): { filepath: string; hash: string } | null {
-  const shortHash = normalizeDocid(docid);
-
-  if (shortHash.length < 1) return null;
-
-  // Look up documents where hash starts with the short hash
-  const doc = db.prepare(`
-    SELECT 'qmd://' || d.collection || '/' || d.path as filepath, d.hash
-    FROM documents d
-    WHERE d.hash LIKE ? AND d.active = 1
-    LIMIT 1
-  `).get(`${shortHash}%`) as { filepath: string; hash: string } | null;
-
-  return doc;
+  const res = lookupDocid(db, docid);
+  return res.status === "found" ? { filepath: res.filepath, hash: res.hash } : null;
 }
 
 export function findSimilarFiles(db: Database, query: string, maxDistance: number = 3, limit: number = 5): string[] {
@@ -3851,14 +3992,11 @@ export function getContextForPath(db: Database, collectionName: string, path: st
 
   // Add all matching path contexts (from most general to most specific)
   if (coll.context) {
-    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-
-    // Collect all matching prefixes
+    // Collect all matching prefixes on directory boundaries (#25)
     const matchingContexts: { prefix: string; context: string }[] = [];
     for (const [prefix, context] of Object.entries(coll.context)) {
-      const normalizedPrefix = prefix.startsWith("/") ? prefix : `/${prefix}`;
-      if (normalizedPath.startsWith(normalizedPrefix)) {
-        matchingContexts.push({ prefix: normalizedPrefix, context });
+      if (matchesContextPathPrefix(path, prefix)) {
+        matchingContexts.push({ prefix: normalizeContextPrefix(prefix), context });
       }
     }
 
@@ -3938,14 +4076,11 @@ export function getContextForFile(db: Database, filepath: string): string | null
 
   // Add all matching path contexts (from most general to most specific)
   if (coll.context) {
-    const normalizedPath = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
-
-    // Collect all matching prefixes
+    // Collect all matching prefixes on directory boundaries (#25)
     const matchingContexts: { prefix: string; context: string }[] = [];
     for (const [prefix, context] of Object.entries(coll.context)) {
-      const normalizedPrefix = prefix.startsWith("/") ? prefix : `/${prefix}`;
-      if (normalizedPath.startsWith(normalizedPrefix)) {
-        matchingContexts.push({ prefix: normalizedPrefix, context });
+      if (matchesContextPathPrefix(relativePath, prefix)) {
+        matchingContexts.push({ prefix: normalizeContextPrefix(prefix), context });
       }
     }
 
@@ -4377,20 +4512,46 @@ function scopedCollectionNames(scope: CollectionScope): string[] | undefined {
   return Array.from(new Set(names));
 }
 
+/**
+ * Resolve effective collection scope for default retrieval (#15):
+ * - Explicit scope (including `[]`) is preserved verbatim.
+ * - Unscoped (`undefined`) restricts to registered collections in
+ *   `store_collections` whenever config has been synced (`store_config.config_hash`)
+ *   or collections are registered, so documents belonging to collections dropped
+ *   from config (`syncConfigToDb`) do not leak into default queries.
+ *   Unconfigured legacy DBs with neither `store_collections` nor `config_hash`
+ *   remain unrestricted.
+ */
+function resolveRetrievalCollections(db: Database, scope: CollectionScope): string[] | undefined {
+  const explicit = scopedCollectionNames(scope);
+  if (explicit !== undefined) return explicit;
+  const registered = db.prepare(`SELECT name FROM store_collections ORDER BY name`).all<{ name: string }>();
+  if (registered.length > 0) {
+    return registered.map(r => r.name);
+  }
+  const hasConfigHash = db.prepare(`SELECT 1 FROM store_config WHERE key = 'config_hash'`).get();
+  if (hasConfigHash) {
+    return [];
+  }
+  return undefined;
+}
+
 const COLLECTION_FILTER = "AND d.collection IN (SELECT value FROM json_each(?))";
 
 /** Rank an FTS5 expression in scope, then hydrate only the winning rowids. */
 export function searchRankedFTS(db: Database, expression: string, limit: number,
   collections: readonly string[] | undefined, allowedPaths?: AllowedDocumentPaths, marker?: string,
   orderByCollectionScope = false) {
-  if (collections?.length === 0 || limit === 0) return [];
+  const explicitScope = collections !== undefined;
+  const effectiveCollections = resolveRetrievalCollections(db, collections);
+  if (effectiveCollections?.length === 0 || limit === 0) return [];
   const scope = materializeAllowedPaths(db, allowedPaths);
-  const ordered = orderByCollectionScope && collections !== undefined && collections.length > 1;
+  const ordered = orderByCollectionScope && explicitScope && effectiveCollections !== undefined && effectiveCollections.length > 1;
   const highlight = marker !== undefined;
   try {
     // Read ranks and hydrated rows from one snapshot, even if another writer updates the index.
     return db.transaction(() => {
-      const collectionJson = collections ? JSON.stringify(collections) : undefined;
+      const collectionJson = effectiveCollections ? JSON.stringify(effectiveCollections) : undefined;
       const rankParams = collectionJson === undefined ? [expression]
         : ordered ? [collectionJson, expression] : [expression, collectionJson];
       // CROSS JOIN keeps FTS MATCH ahead of relational filters, without a global candidate cap.
@@ -4401,7 +4562,7 @@ export function searchRankedFTS(db: Database, expression: string, limit: number,
         CROSS JOIN documents d ON d.id = documents_fts.rowid
         ${ordered ? "CROSS JOIN requested ON requested.value = d.collection" : ""}
         WHERE documents_fts MATCH ? AND d.active = 1
-          ${collections && !ordered ? COLLECTION_FILTER : ""}
+          ${effectiveCollections && !ordered ? COLLECTION_FILTER : ""}
           ${scope?.filterSql ?? ""}
         ORDER BY rank, ${ordered ? "requested.key" : "d.collection"}, d.path LIMIT ?
       `).all<{ id: number; rank: number }>(...rankParams, ...(scope ? [scope.id] : []), limit);
@@ -4660,9 +4821,9 @@ function vectorScanScope(db: Database, limit: number, collectionName: Collection
   if (requestedLimit === 0) return;
 
   const scopeStart = performance.now();
-  const names = scopedCollectionNames(collectionName);
+  const names = resolveRetrievalCollections(db, collectionName);
   trace?.({ stage: "scope_resolution", durationMs: performance.now() - scopeStart });
-  // An explicit empty allowlist must never broaden into a global search.
+  // An explicit empty allowlist (or config with zero registered collections) must never broaden into a global search.
   if (names?.length === 0) return;
   return { names, requestedLimit };
 }
@@ -4921,9 +5082,11 @@ function getHashesForEmbedding(db: Database, model: string = DEFAULT_EMBED_MODEL
 export function clearAllEmbeddings(db: Database, collection?: string): void {
   ensureEmptyEmbeddingTable(db);
   if (!collection) {
-    db.exec(`DELETE FROM content_vectors`);
-    db.exec(`DELETE FROM content_embedding_empty`);
-    db.exec(`DROP TABLE IF EXISTS vectors_vec`);
+    db.transaction(() => {
+      db.exec(`DELETE FROM content_vectors`);
+      db.exec(`DELETE FROM content_embedding_empty`);
+      db.exec(`DROP TABLE IF EXISTS vectors_vec`);
+    }).immediate();
     return;
   }
 
@@ -4939,11 +5102,11 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
       )
   `;
 
-  const vecTableExists = db
-    .prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='vectors_vec'`)
-    .get();
+  withLazyContentVectorMigration(db, () => db.transaction(() => {
+    const vecTableExists = db
+      .prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='vectors_vec'`)
+      .get();
 
-  withLazyContentVectorMigration(db, () => {
     if (vecTableExists) {
       const hashSeqRows = db.prepare(`
         SELECT cv.hash, cv.seq
@@ -4969,7 +5132,7 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
     if (remaining.n === 0) {
       db.exec(`DROP TABLE IF EXISTS vectors_vec`);
     }
-  });
+  }).immediate());
 }
 
 type EmbeddingRow = {
@@ -5049,7 +5212,7 @@ export function insertEmbedding(
 }
 
 function removeIncompleteEmbeddings(db: Database, expectedChunksByHash: Map<string, number>, model: string): number {
-  return withLazyContentVectorMigration(db, () => {
+  return withLazyContentVectorMigration(db, () => db.transaction(() => {
     let removed = 0;
     const rowsStmt = db.prepare(`SELECT seq FROM content_vectors WHERE hash = ? AND model = ?`);
     const deleteContentStmt = db.prepare(`DELETE FROM content_vectors WHERE hash = ? AND model = ?`);
@@ -5067,11 +5230,21 @@ function removeIncompleteEmbeddings(db: Database, expectedChunksByHash: Map<stri
     }
 
     return removed;
-  });
+  }).immediate());
 }
 
-function removeStaleEmbeddingChunks(db: Database, hash: string, model: string, fingerprint: string): void {
-  withLazyContentVectorMigration(db, () => {
+function removeStaleEmbeddingChunks(
+  db: Database,
+  hash: string,
+  model: string,
+  fingerprint: string,
+  scopedProtection?: ScopedHashProtection,
+): void {
+  withLazyContentVectorMigration(db, () => db.transaction(() => {
+    // A5: Protect live active-model vectors for a hash shared with another active collection.
+    if (shouldProtectSharedHash(db, hash, model, fingerprint, scopedProtection)) {
+      return;
+    }
     const staleRows = db.prepare(`
       SELECT seq FROM content_vectors
       WHERE hash = ? AND (model != ? OR embed_fingerprint != ?)
@@ -5084,7 +5257,7 @@ function removeStaleEmbeddingChunks(db: Database, hash: string, model: string, f
       DELETE FROM content_vectors
       WHERE hash = ? AND (model != ? OR embed_fingerprint != ?)
     `).run(hash, model, fingerprint);
-  });
+  }).immediate());
 }
 
 // =============================================================================
@@ -5325,40 +5498,20 @@ function getIgnoredLookupMatch(db: Database, query: string): DocumentExcludedByI
 }
 
 /**
- * Find a document by filename/path, docid (#hash), or with fuzzy matching.
+ * Find a document by filename/path, docid (#hash), or unique path-boundary suffix (#4).
  * Returns document metadata without body by default.
  *
- * Supports:
- * - Virtual paths: qmd://collection/path/to/file.md
- * - Absolute paths: /path/to/file.md
- * - Relative paths: path/to/file.md
- * - Short docid: #abc123 (first 6 chars of hash)
+ * Strict resolution ladder:
+ * 1. Exact docid (#abc123) — checks for hash-prefix collisions across distinct hashes.
+ * 2. Exact canonical URI (qmd://collection/path), exact absolute path, exact
+ *    collection/path, or exact relative path.
+ * 3. Unique `/`-anchored path-component-boundary suffix (e.g. `notes.md` matches
+ *    `docs/notes.md` when unique, never `meeting-notes.md`). Multiple matches
+ *    return `{ error: "ambiguous", query, candidates }`.
  */
 export function findDocument(db: Database, filename: string, options: { includeBody?: boolean } = {}): DocumentResult | DocumentLookupError {
-  let filepath = filename;
-  const colonMatch = filepath.match(/:(\d+)$/);
-  if (colonMatch) {
-    filepath = filepath.slice(0, -colonMatch[0].length);
-  }
-
-  // Check if this is a docid lookup (#abc123, abc123, "#abc123", "abc123", etc.)
-  if (isDocid(filepath)) {
-    const docidMatch = findDocumentByDocid(db, filepath);
-    if (docidMatch) {
-      filepath = docidMatch.filepath;
-    } else {
-      return { error: "not_found", query: filename, similarFiles: [] };
-    }
-  }
-
-  if (filepath.startsWith('~/')) {
-    filepath = homedir() + filepath.slice(1);
-  }
-
+  const ref = parseDocRef(filename, homedir());
   const bodyCol = options.includeBody ? `, content.doc as body` : ``;
-
-  // Build computed columns
-  // Note: absoluteFilepath is computed from YAML collections after query
   const selectCols = `
     'qmd://' || d.collection || '/' || d.path as virtual_path,
     d.collection || '/' || d.path as display_path,
@@ -5370,85 +5523,159 @@ export function findDocument(db: Database, filename: string, options: { includeB
     ${bodyCol}
   `;
 
-  // Try to match by virtual path first
-  const virtual = parseVirtualPath(filepath);
-  // Parsing also accepts alternate spellings and query strings. Exact reads
-  // must preserve the literal input before falling back to fuzzy/absolute paths.
-  const exactVirtual = virtual && `qmd://${virtual.collectionName}/${virtual.path}` === filepath ? virtual : null;
-  let doc = exactVirtual ? db.prepare(`
-    SELECT ${selectCols}
-    FROM documents d
-    JOIN content ON content.hash = d.hash
-    WHERE d.collection = ? AND d.path = ? AND d.active = 1
-  `).get(exactVirtual.collectionName, exactVirtual.path) as DbDocRow | null : db.prepare(`
-    SELECT ${selectCols}
-    FROM documents d
-    JOIN content ON content.hash = d.hash
-    WHERE 'qmd://' || d.collection || '/' || d.path = ? AND d.active = 1
-  `).get(filepath) as DbDocRow | null;
+  const toResult = (doc: DbDocRow): DocumentResult => {
+    const virtualPath = doc.virtual_path || `qmd://${doc.collection}/${doc.display_path}`;
+    const context = getContextForFile(db, virtualPath);
+    return {
+      filepath: virtualPath,
+      displayPath: doc.display_path,
+      title: doc.title,
+      context,
+      hash: doc.hash,
+      docid: getDocid(doc.hash),
+      collectionName: doc.collection,
+      modifiedAt: doc.modified_at,
+      bodyLength: doc.body_length,
+      ...(options.includeBody && doc.body !== undefined && { body: doc.body }),
+    };
+  };
 
-  // Try fuzzy match by virtual path
-  if (!doc) {
-    doc = db.prepare(`
+  const resolveRows = (rows: DbDocRow[]): DocumentResult | DocumentLookupError | null => {
+    if (rows.length === 1) return toResult(rows[0]!);
+    if (rows.length > 1) {
+      return {
+        error: "ambiguous",
+        query: filename,
+        candidates: rows.map(r => r.virtual_path),
+      };
+    }
+    return null;
+  };
+
+  // Tier 1: Exact docid lookup with collision detection across distinct hashes.
+  if (ref.kind === "docid") {
+    const docidResult = lookupDocid(db, ref.docid);
+    if (docidResult.status === "not_found") {
+      return { error: "not_found", query: filename, similarFiles: [] };
+    }
+    if (docidResult.status === "ambiguous") {
+      return { error: "ambiguous", query: filename, candidates: docidResult.candidates };
+    }
+    const row = db.prepare(`
       SELECT ${selectCols}
       FROM documents d
       JOIN content ON content.hash = d.hash
-      WHERE 'qmd://' || d.collection || '/' || d.path LIKE ? ESCAPE '#' AND d.active = 1
+      WHERE 'qmd://' || d.collection || '/' || d.path = ? AND d.active = 1
       LIMIT 1
-    `).get(`%${escapeLikePattern(filepath)}`) as DbDocRow | null;
+    `).get<DbDocRow>(docidResult.filepath);
+    return row ? toResult(row) : { error: "not_found", query: filename, similarFiles: [] };
   }
 
-  // Try to match by absolute path (requires looking up collection paths from DB)
-  if (!doc && !filepath.startsWith('qmd://')) {
-    const collections = getStoreCollections(db);
-    for (const coll of collections) {
-      let relativePath: string | null = null;
-
-      // If filepath is absolute and starts with collection path, extract relative part
-      if (!coll.projected && filepath.startsWith(coll.path + '/')) {
-        relativePath = filepath.slice(coll.path.length + 1);
-      }
-      // Otherwise treat filepath as relative to collection
-      else if (!filepath.startsWith('/')) {
-        relativePath = filepath;
-      }
-
-      if (relativePath) {
-        doc = db.prepare(`
-          SELECT ${selectCols}
-          FROM documents d
-          JOIN content ON content.hash = d.hash
-          WHERE d.collection = ? AND d.path = ? AND d.active = 1
-        `).get(coll.name, relativePath) as DbDocRow | null;
-        if (doc) break;
-      }
-    }
+  // Tier 2a: Exact canonical qmd:// URI (never falls back to fuzzy/suffix matching).
+  if (ref.kind === "invalid_virtual") {
+    return { error: "not_found", query: filename, similarFiles: findSimilarFiles(db, ref.raw, 5, 5) };
   }
-
-  if (!doc) {
-    const ignored = getIgnoredLookupMatch(db, filepath);
+  if (ref.kind === "virtual") {
+    const row = db.prepare(`
+      SELECT ${selectCols}
+      FROM documents d
+      JOIN content ON content.hash = d.hash
+      WHERE d.collection = ? AND (d.path = ? OR d.path = ?) AND d.active = 1
+      ORDER BY CASE WHEN d.path = ? THEN 0 ELSE 1 END
+      LIMIT 1
+    `).get<DbDocRow>(ref.collection, ref.path, ref.raw, ref.path);
+    if (row) return toResult(row);
+    const ignored = getIgnoredLookupMatch(db, ref.raw);
     if (ignored) return ignored;
-
-    const similar = findSimilarFiles(db, filepath, 5, 5);
-    return { error: "not_found", query: filename, similarFiles: similar };
+    return { error: "not_found", query: filename, similarFiles: findSimilarFiles(db, ref.raw, 5, 5) };
   }
 
-  // Get context using virtual path
-  const virtualPath = doc.virtual_path || `qmd://${doc.collection}/${doc.display_path}`;
-  const context = getContextForFile(db, virtualPath);
+  // Tier 2b: Exact absolute filesystem path (mapped via registered collections).
+  if (ref.kind === "absolute") {
+    const collections = getStoreCollections(db);
+    const normalizedRefPath = ref.path.replace(/\\/g, "/");
+    const matches: DbDocRow[] = [];
+    for (const coll of collections) {
+      if (coll.projected || !coll.path) continue;
+      const normalizedCollPath = coll.path.replace(/\\/g, "/");
+      const prefix = normalizedCollPath.endsWith("/") ? normalizedCollPath : `${normalizedCollPath}/`;
+      if (!normalizedRefPath.startsWith(prefix)) continue;
+      const relativePath = normalizedRefPath.slice(prefix.length);
+      if (!relativePath) continue;
+      const row = db.prepare(`
+        SELECT ${selectCols}
+        FROM documents d
+        JOIN content ON content.hash = d.hash
+        WHERE d.collection = ? AND d.path = ? AND d.active = 1
+        LIMIT 1
+      `).get<DbDocRow>(coll.name, relativePath);
+      if (row) matches.push(row);
+    }
+    const resolvedAbsolute = resolveRows(matches);
+    if (resolvedAbsolute) return resolvedAbsolute;
 
-  return {
-    filepath: virtualPath,
-    displayPath: doc.display_path,
-    title: doc.title,
-    context,
-    hash: doc.hash,
-    docid: getDocid(doc.hash),
-    collectionName: doc.collection,
-    modifiedAt: doc.modified_at,
-    bodyLength: doc.body_length,
-    ...(options.includeBody && doc.body !== undefined && { body: doc.body }),
-  };
+    // Fallback for legacy rows that stored a literal leading-slash path.
+    const exactRows = db.prepare(`
+      SELECT ${selectCols}
+      FROM documents d
+      JOIN content ON content.hash = d.hash
+      WHERE d.path = ? AND d.active = 1
+      ORDER BY d.collection, d.path
+      LIMIT 10
+    `).all<DbDocRow>(ref.path);
+    const resolvedExact = resolveRows(exactRows);
+    if (resolvedExact) return resolvedExact;
+
+    const ignored = getIgnoredLookupMatch(db, ref.raw);
+    if (ignored) return ignored;
+    return { error: "not_found", query: filename, similarFiles: findSimilarFiles(db, ref.raw, 5, 5) };
+  }
+
+  // Tier 2c: Relative / collection-prefixed / path-boundary suffix ladder.
+  const relPath = ref.path;
+
+  // 2c-i. Exact collection-prefixed path (`collection/path`)
+  const collPrefixedRows = db.prepare(`
+    SELECT ${selectCols}
+    FROM documents d
+    JOIN content ON content.hash = d.hash
+    WHERE d.collection || '/' || d.path = ? AND d.active = 1
+    ORDER BY d.collection, d.path
+    LIMIT 10
+  `).all<DbDocRow>(relPath);
+  const resolvedCollPrefixed = resolveRows(collPrefixedRows);
+  if (resolvedCollPrefixed) return resolvedCollPrefixed;
+
+  // 2c-ii. Exact relative document path (`d.path = ?`)
+  const exactPathRows = db.prepare(`
+    SELECT ${selectCols}
+    FROM documents d
+    JOIN content ON content.hash = d.hash
+    WHERE d.path = ? AND d.active = 1
+    ORDER BY d.collection, d.path
+    LIMIT 10
+  `).all<DbDocRow>(relPath);
+  const resolvedExactPath = resolveRows(exactPathRows);
+  if (resolvedExactPath) return resolvedExactPath;
+
+  // Tier 3: Unique `/`-anchored path-component-boundary suffix (`d.path LIKE '%/' || ?`).
+  // Never matches mid-filename fragments like `meeting-notes.md` for `notes.md`.
+  const suffixRows = db.prepare(`
+    SELECT ${selectCols}
+    FROM documents d
+    JOIN content ON content.hash = d.hash
+    WHERE d.path LIKE ? ESCAPE '#' AND d.active = 1
+    ORDER BY d.collection, d.path
+    LIMIT 10
+  `).all<DbDocRow>(`%/${escapeLikePattern(relPath)}`);
+  const resolvedSuffix = resolveRows(suffixRows);
+  if (resolvedSuffix) return resolvedSuffix;
+
+  const ignored = getIgnoredLookupMatch(db, ref.raw);
+  if (ignored) return ignored;
+
+  const similar = findSimilarFiles(db, ref.raw, 5, 5);
+  return { error: "not_found", query: filename, similarFiles: similar };
 }
 
 /**
@@ -5508,14 +5735,6 @@ export function getDocumentBody(db: Database, doc: DocumentResult | { filepath: 
   return body;
 }
 
-
-/**
- * Escape a user-supplied string so it is matched literally by SQLite LIKE.
- * Uses '#' as the ESCAPE character (avoids quote-escaping pitfalls with '\\').
- */
-export function escapeLikePattern(value: string): string {
-  return value.replace(/#/g, "##").replace(/%/g, "#%").replace(/_/g, "#_");
-}
 
 type CommaListMatch = {
   collection: string;
@@ -5592,12 +5811,18 @@ export function resolveCommaListName(db: Database, name: string): CommaListResol
   }
 
   if (isDocid(trimmed)) {
-    const docidMatch = findDocumentByDocid(db, trimmed);
-    if (!docidMatch) return finishCommaListResolve(db, trimmed, []);
+    const docidResult = lookupDocid(db, trimmed);
+    if (docidResult.status === "not_found") return finishCommaListResolve(db, trimmed, []);
+    if (docidResult.status === "ambiguous") {
+      return {
+        ok: false,
+        error: `Ambiguous docid ${trimmed}: ${docidResult.candidates.join(", ")}`,
+      };
+    }
     const rows = commaListSelect(
       db,
       `'qmd://' || d.collection || '/' || d.path = ?`,
-      [docidMatch.filepath],
+      [docidResult.filepath],
     );
     return finishCommaListResolve(db, trimmed, rows);
   }
@@ -6046,6 +6271,10 @@ export async function vectorSearchQuery(
   const collection = options?.collection;
   const allowedPaths = options?.allowedPaths;
   const intent = options?.intent;
+
+  // #15: Preserve explicit empty scope (and zero registered collections) without invoking expandQuery.
+  const effectiveCollections = resolveRetrievalCollections(store.db, collection);
+  if (effectiveCollections?.length === 0) return [];
 
   const hasVectors = !!store.db.prepare(
     `SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`
