@@ -60,7 +60,6 @@ import {
   formatQueryForEmbedding,
   formatDocForEmbedding,
   DEFAULT_EMBED_MODEL_URI,
-  EMBED_CONTEXT_SIZE,
   DEFAULT_RERANK_MODEL_URI,
   DEFAULT_GENERATE_MODEL_URI,
   SessionReleasedError,
@@ -78,8 +77,13 @@ import {
   transferDocumentEmbeddingInputs,
 } from "./embedding/input-cache.js";
 import {
+  CHUNK_OVERLAP_TOKENS,
+  CHUNK_SIZE_TOKENS,
+  LEGACY_CONTENT_VECTOR_COLUMNS,
   LEDGER_SCHEMA_VERSION,
   assertSchemaVersionSupported,
+  computeEmbeddingFingerprint,
+  ensureLegacyContentVectorColumns,
   findEmbedSpace,
   gcEmbeddingLedger,
   getLedgerSchemaVersion,
@@ -89,6 +93,7 @@ import {
   removePreMigrationBackup,
   scanLedgerSpaceVectors,
   spaceVecTableName,
+  type ChunkStrategy,
   type EmbedSpaceRow,
   type LedgerVectorMatch,
 } from "./embedding/ledger.js";
@@ -287,14 +292,6 @@ export const DEFAULT_MULTI_GET_MAX_BYTES = 64 * 1024; // 64KB
 export const DEFAULT_EMBED_MAX_DOCS_PER_BATCH = 64;
 export const DEFAULT_EMBED_MAX_BATCH_BYTES = 64 * 1024 * 1024; // 64MB
 
-const EMBED_FINGERPRINT_PROBE_QUERY = "__qmd_embedding_query_probe__";
-const EMBED_FINGERPRINT_PROBE_TITLE = "__qmd_embedding_title_probe__";
-const EMBED_FINGERPRINT_PROBE_DOC = "__qmd_embedding_document_probe__";
-
-// Chunking: 900 tokens per chunk with 15% overlap
-// Increased from 800 to accommodate smart chunking finding natural break points
-const CHUNK_SIZE_TOKENS = 900;
-const CHUNK_OVERLAP_TOKENS = Math.floor(CHUNK_SIZE_TOKENS * 0.15);  // 135 tokens (15% overlap)
 // Fallback char-based approximation for sync chunking (~4 chars per token)
 const CHUNK_SIZE_CHARS = CHUNK_SIZE_TOKENS * 4;  // 3600 chars
 const CHUNK_OVERLAP_CHARS = CHUNK_OVERLAP_TOKENS * 4;  // 540 chars
@@ -306,19 +303,7 @@ export function getEmbeddingFingerprint(
   model: string = DEFAULT_EMBED_MODEL,
   chunkStrategy: ChunkStrategy = "regex",
 ): string {
-  const significant = [
-    `model:${model}`,
-    `context_tokens:${EMBED_CONTEXT_SIZE}`,
-    `query:${formatQueryForEmbedding(EMBED_FINGERPRINT_PROBE_QUERY, model)}`,
-    `doc:${formatDocForEmbedding(EMBED_FINGERPRINT_PROBE_DOC, EMBED_FINGERPRINT_PROBE_TITLE, model)}`,
-    `chunk_tokens:${CHUNK_SIZE_TOKENS}`,
-    `chunk_overlap_tokens:${CHUNK_OVERLAP_TOKENS}`,
-  ];
-  // Regex is the default; other chunking strategies add their own identity.
-  if (chunkStrategy !== "regex") significant.push(`chunk_strategy:${chunkStrategy}`);
-  if (chunkStrategy === "semantic") significant.push(`semantic_chunking_version:${SEMANTIC_CHUNKING_VERSION}`);
-  // Namespace full-input vectors separately from the old unversioned hashes.
-  return `v2-${createHash("sha256").update(significant.join("\n")).digest("hex").slice(0, 6)}`;
+  return computeEmbeddingFingerprint(model, chunkStrategy);
 }
 
 /**
@@ -562,7 +547,7 @@ export function findBestCutoff(
 // Chunk Strategy
 // =============================================================================
 
-export type ChunkStrategy = "auto" | "regex" | "semantic";
+export type { ChunkStrategy };
 
 /**
  * Merge two sets of break points (e.g. regex + AST), keeping the highest
@@ -1969,22 +1954,12 @@ export async function reindexCollection(
   );
 }
 
-const CONTENT_VECTOR_DESIRED_COLUMNS: { name: string; definition: string }[] = [
-  { name: "seq", definition: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "pos", definition: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "chunk_len", definition: "INTEGER NOT NULL DEFAULT 0" },
-  { name: "model", definition: "TEXT NOT NULL DEFAULT ''" },
-  { name: "embed_fingerprint", definition: "TEXT NOT NULL DEFAULT ''" },
-  { name: "total_chunks", definition: "INTEGER NOT NULL DEFAULT 1" },
-  { name: "embedded_at", definition: "TEXT NOT NULL DEFAULT ''" },
-];
-
 function isContentVectorColumnError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   if (!/(no such column|has no column named)/i.test(message)) {
     return false;
   }
-  return CONTENT_VECTOR_DESIRED_COLUMNS.some(col => message.includes(col.name));
+  return LEGACY_CONTENT_VECTOR_COLUMNS.some(col => message.includes(col.name));
 }
 
 /**
@@ -2012,19 +1987,7 @@ function ensureContentVectorsStatusIndex(db: Database): void {
 }
 
 function runContentVectorColumnRepairs(db: Database): void {
-  for (const column of CONTENT_VECTOR_DESIRED_COLUMNS) {
-    try {
-      db.exec(`ALTER TABLE content_vectors ADD COLUMN ${column.name} ${column.definition}`);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      // The repair series is intentionally idempotent: most columns should
-      // already exist, and another caller may have repaired a missing column
-      // between the failed query and this ALTER series.
-      if (!message.includes("duplicate column name")) {
-        throw error;
-      }
-    }
-  }
+  ensureLegacyContentVectorColumns(db, { force: true });
   ensureContentVectorsStatusIndex(db);
 }
 
@@ -6609,45 +6572,32 @@ export type CommaListResolve =
   | { ok: true; match: CommaListMatch }
   | { ok: false; error: string };
 
-type CommaListRow = {
-  collection: string;
-  path: string;
-  virtual_path: string;
-  body_length: number;
-};
-
-function commaListSelect(db: Database, whereSql: string, params: string[]): CommaListRow[] {
+function commaListSelect(db: Database, whereSql: string, params: string[]): CommaListMatch[] {
   const byteLenSql = contentByteLengthExpr(db, "content");
   return db.prepare(`
     SELECT
       d.collection,
       d.path,
-      'qmd://' || d.collection || '/' || d.path as virtual_path,
-      ${byteLenSql} as body_length
+      'qmd://' || d.collection || '/' || d.path as virtualPath,
+      ${byteLenSql} as bodyLength
     FROM documents d
     JOIN content ON content.hash = d.hash
     WHERE d.active = 1 AND (${whereSql})
     ORDER BY d.collection, d.path
-  `).all(...params) as CommaListRow[];
+  `).all(...params) as CommaListMatch[];
 }
 
-function finishCommaListResolve(db: Database, name: string, rows: CommaListRow[]): CommaListResolve {
+function finishCommaListResolve(db: Database, name: string, rows: CommaListMatch[]): CommaListResolve {
   if (rows.length === 1) {
-    const row = rows[0]!;
     return {
       ok: true,
-      match: {
-        collection: row.collection,
-        path: row.path,
-        virtualPath: row.virtual_path,
-        bodyLength: row.body_length,
-      },
+      match: rows[0]!,
     };
   }
   if (rows.length > 1) {
     return {
       ok: false,
-      error: `Ambiguous path ${name}: ${rows.map(r => r.virtual_path).join(", ")}`,
+      error: `Ambiguous path ${name}: ${rows.map(r => r.virtualPath).join(", ")}`,
     };
   }
   const similar = findSimilarFiles(db, name, 5, 3);

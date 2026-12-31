@@ -54,14 +54,16 @@ const SQLITE_VEC_MAX_K = 4096;
 const SQLITE_MAGIC_HEADER = Buffer.from("SQLite format 3\0", "ascii");
 const SQLITE_MIN_HEADER_BYTES = 100;
 
-// Matches src/store.ts getEmbeddingFingerprint() for semantic strategy detection during v1 -> v2 migration.
+export type ChunkStrategy = "auto" | "regex" | "semantic";
+
+export const CHUNK_SIZE_TOKENS = 900;
+export const CHUNK_OVERLAP_TOKENS = Math.floor(CHUNK_SIZE_TOKENS * 0.15);
+
 const EMBED_FINGERPRINT_PROBE_QUERY = "__qmd_embedding_query_probe__";
 const EMBED_FINGERPRINT_PROBE_TITLE = "__qmd_embedding_title_probe__";
 const EMBED_FINGERPRINT_PROBE_DOC = "__qmd_embedding_document_probe__";
-const CHUNK_SIZE_TOKENS = 900;
-const CHUNK_OVERLAP_TOKENS = Math.floor(CHUNK_SIZE_TOKENS * 0.15);
 
-const LEGACY_CONTENT_VECTOR_COLUMNS: ReadonlyArray<{ name: string; definition: string }> = [
+export const LEGACY_CONTENT_VECTOR_COLUMNS: ReadonlyArray<{ name: string; definition: string }> = [
   { name: "seq", definition: "INTEGER NOT NULL DEFAULT 0" },
   { name: "pos", definition: "INTEGER NOT NULL DEFAULT 0" },
   { name: "chunk_len", definition: "INTEGER NOT NULL DEFAULT 0" },
@@ -258,11 +260,16 @@ function isSqliteVecLoaded(db: Database): boolean {
   }
 }
 
-function getVecTableDimensions(db: Database, tableName: string): number | null {
+export function getVecTableDimensions(
+  db: Database,
+  tableName: string,
+  options?: { requiredSubstrings?: readonly string[] },
+): number | null {
   const row = db.prepare(
     `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`,
   ).get<{ sql?: string }>(tableName);
   if (!row?.sql) return null;
+  if (options?.requiredSubstrings?.some(sub => !row.sql!.includes(sub))) return null;
   const match = row.sql.match(/float\[(\d+)\]/i);
   if (!match?.[1]) return null;
   const parsed = Number.parseInt(match[1], 10);
@@ -277,10 +284,13 @@ function getColumnSet(db: Database, tableName: string): Set<string> {
 /**
  * Idempotently ensure legacy `content_vectors` has every column expected by
  * mirror writes (`seq`, `pos`, `chunk_len`, `model`, `embed_fingerprint`,
- * `total_chunks`, `embedded_at`). Cached per Database instance.
+ * `total_chunks`, `embedded_at`). Cached per Database instance unless `force` is set.
  */
-function ensureLegacyContentVectorColumns(db: Database): void {
-  if (repairedLegacyContentVectorDbs.has(db)) return;
+export function ensureLegacyContentVectorColumns(
+  db: Database,
+  options?: { force?: boolean },
+): void {
+  if (!options?.force && repairedLegacyContentVectorDbs.has(db)) return;
   if (!tableExists(db, "content_vectors")) return;
 
   const existing = getColumnSet(db, "content_vectors");
@@ -297,7 +307,10 @@ function ensureLegacyContentVectorColumns(db: Database): void {
   repairedLegacyContentVectorDbs.add(db);
 }
 
-function computeSemanticEmbeddingFingerprint(modelId: string): string {
+export function computeEmbeddingFingerprint(
+  modelId: string,
+  chunkStrategy: ChunkStrategy = "regex",
+): string {
   const significant = [
     `model:${modelId}`,
     `context_tokens:${EMBED_CONTEXT_SIZE}`,
@@ -305,9 +318,11 @@ function computeSemanticEmbeddingFingerprint(modelId: string): string {
     `doc:${formatDocForEmbedding(EMBED_FINGERPRINT_PROBE_DOC, EMBED_FINGERPRINT_PROBE_TITLE, modelId)}`,
     `chunk_tokens:${CHUNK_SIZE_TOKENS}`,
     `chunk_overlap_tokens:${CHUNK_OVERLAP_TOKENS}`,
-    `chunk_strategy:semantic`,
-    `semantic_chunking_version:${SEMANTIC_CHUNKING_VERSION}`,
   ];
+  // Regex is the default; other chunking strategies add their own identity.
+  if (chunkStrategy !== "regex") significant.push(`chunk_strategy:${chunkStrategy}`);
+  if (chunkStrategy === "semantic") significant.push(`semantic_chunking_version:${SEMANTIC_CHUNKING_VERSION}`);
+  // Namespace full-input vectors separately from the old unversioned hashes.
   return `v2-${createHash("sha256").update(significant.join("\n")).digest("hex").slice(0, 6)}`;
 }
 
@@ -1289,7 +1304,7 @@ export function migrateToEmbeddingLedger(
     if (!embedFingerprint) return false;
     let semanticFp = semanticFpCache.get(modelId);
     if (semanticFp === undefined) {
-      semanticFp = computeSemanticEmbeddingFingerprint(modelId);
+      semanticFp = computeEmbeddingFingerprint(modelId, "semantic");
       semanticFpCache.set(modelId, semanticFp);
     }
     return embedFingerprint === semanticFp;

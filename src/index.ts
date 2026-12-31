@@ -251,12 +251,16 @@ export interface LexSearchOptions {
  * Options for searchVector() — vector similarity search.
  */
 export interface VectorSearchOptions {
+  /** Maximum number of results to return (default: 20). */
   limit?: number;
-  collection?: string | string[];
+  /** Restrict search to one or more collection names. */
+  collection?: string | readonly string[];
   /** Restrict only the listed collections to exact relative document paths. */
   allowedPaths?: AllowedDocumentPaths;
-  /** Optional coarse wall-clock timings for the vector retrieval stages. */
+  /** Optional stage timing callback for vector retrieval diagnostics. */
   trace?: VectorSearchTrace;
+  /** Invoked when query embedding fails and vector search degrades to empty results. */
+  onDegraded?: InternalVSearchOptions["onDegraded"];
 }
 
 /**
@@ -551,7 +555,17 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
       });
     },
     searchLex: async (q, opts) => internal.searchFTS(q, opts?.limit, opts?.collection, opts?.allowedPaths),
-    searchVector: async (q, opts) => internal.searchVec(q, llm.embedModelName, opts?.limit, opts?.collection, undefined, undefined, opts?.trace, opts?.allowedPaths),
+    searchVector: async (q, opts) => internal.searchVec(
+      q,
+      llm.embedModelName,
+      opts?.limit,
+      opts?.collection,
+      undefined,
+      undefined,
+      opts?.trace,
+      opts?.allowedPaths,
+      opts?.onDegraded ? (error) => opts.onDegraded!({ lane: "vec", error }) : undefined,
+    ),
     embedQuery: (text, opts) => embedQueryForStore(internal, text, opts),
     vsearch: async (q, opts) => vectorSearchQuery(internal, q, opts),
     expandQuery: async (q) => internal.expandQuery(q),

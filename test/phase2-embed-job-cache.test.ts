@@ -638,6 +638,14 @@ describe("#5 embedQuery & onDegraded, and #8 decisionQuery cause/retries", () =>
       });
       expect(fallbackHybrid.length).toBeGreaterThan(0);
       expect(await store.searchVector("Vector indexing")).toEqual([]);
+      const vecDegradedEvents: Array<{ lane: "vec"; error: EmbedError }> = [];
+      expect(
+        await store.searchVector("Vector indexing", {
+          onDegraded: (info) => vecDegradedEvents.push(info),
+        }),
+      ).toEqual([]);
+      expect(vecDegradedEvents).toHaveLength(1);
+      expect(vecDegradedEvents[0]?.error.code).toBe("backend_unavailable");
       expect(await store.vsearch("Vector indexing", { expand: false })).toEqual([]);
       expect(await store.discoverCandidates({ query: "Vector indexing", lane: "vec", limit: 5 })).toEqual([]);
 

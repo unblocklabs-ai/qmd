@@ -60,9 +60,11 @@ import {
   findEmbedSpace,
   gcEmbeddingLedger,
   getDocumentAttemptCounts,
+  getVecTableDimensions,
   pruneSupersededDimensionSpaces,
   recordDocumentManifestFailure,
   syncLegacyMirrorForSpace,
+  type ChunkStrategy,
   type EmbedSpaceRow,
   type LedgerChunkInput,
   type MirrorLegacyOptions,
@@ -113,8 +115,6 @@ export type EmbedResult = {
   structuralChunksOmitted?: number;
 };
 
-type EmbedJobChunkStrategy = "regex" | "auto" | "semantic";
-
 export type EmbedOptions = {
   force?: boolean;
   model?: string;
@@ -125,7 +125,7 @@ export type EmbedOptions = {
   collection?: string;
   maxDocsPerBatch?: number;
   maxBatchBytes?: number;
-  chunkStrategy?: EmbedJobChunkStrategy;
+  chunkStrategy?: ChunkStrategy;
   /**
    * Max wall-clock duration for the whole embed session, in milliseconds. When the
    * cap is reached, remaining document batches are skipped (re-run `qmd embed` to
@@ -162,11 +162,11 @@ export type EmbedJobDeps = {
   chunkOverlapTokens: number;
   chunkWindowTokens: number;
   ensureVecTable: (dimensions: number) => void;
-  getEmbeddingChunkStrategy: () => EmbedJobChunkStrategy;
-  setEmbeddingChunkStrategy: (strategy: EmbedJobChunkStrategy) => void;
-  getEmbeddingFingerprint: (model: string, chunkStrategy: EmbedJobChunkStrategy) => string;
-  getForcedEmbeddingDocs: (collection: string | undefined, model: string, chunkStrategy: EmbedJobChunkStrategy) => PendingEmbeddingDoc[];
-  getPendingEmbeddingDocs: (collection: string | undefined, model: string, chunkStrategy: EmbedJobChunkStrategy) => PendingEmbeddingDoc[];
+  getEmbeddingChunkStrategy: () => ChunkStrategy;
+  setEmbeddingChunkStrategy: (strategy: ChunkStrategy) => void;
+  getEmbeddingFingerprint: (model: string, chunkStrategy: ChunkStrategy) => string;
+  getForcedEmbeddingDocs: (collection: string | undefined, model: string, chunkStrategy: ChunkStrategy) => PendingEmbeddingDoc[];
+  getPendingEmbeddingDocs: (collection: string | undefined, model: string, chunkStrategy: ChunkStrategy) => PendingEmbeddingDoc[];
   shouldProtectSharedHash: (hash: string, targetModel: string, targetFingerprint: string, protection?: ScopedHashProtection) => boolean;
   hasVectorsOutsideScopedClear: (collection: string) => boolean;
   clearAllEmbeddings: (collection?: string) => void;
@@ -178,7 +178,7 @@ export type EmbedJobDeps = {
     overlapTokens?: number,
     windowTokens?: number,
     filepath?: string,
-    chunkStrategy?: EmbedJobChunkStrategy,
+    chunkStrategy?: ChunkStrategy,
     signal?: AbortSignal,
     tokenizer?: Pick<LlamaCpp, "tokenize" | "detokenize">,
   ) => Promise<{ text: string; pos: number; tokens: number }[]>;
@@ -287,15 +287,9 @@ function reasonFromError(error: unknown): string {
 function toEmbedError(error: unknown, fallbackCode: EmbedError["code"] = "input_rejected"): EmbedError {
   if (isEmbedError(error)) return error;
   const message = error instanceof Error ? error.message : String(error);
-  if (/disabled|unavailable|failed to load|model.*not found|ENOENT/i.test(message)) {
-    return new EmbedError("backend_unavailable", message, { cause: error });
-  }
-  if (/mismatch/i.test(message) && /model/i.test(message)) {
-    return new EmbedError("model_mismatch", message, { cause: error });
-  }
-  if (error instanceof Error && error.name === "AbortError") {
-    return new EmbedError("aborted", message, { cause: error });
-  }
+  if (/disabled|unavailable|failed to load|model.*not found|ENOENT/i.test(message)) return new EmbedError("backend_unavailable", message, { cause: error });
+  if (/mismatch/i.test(message) && /model/i.test(message)) return new EmbedError("model_mismatch", message, { cause: error });
+  if (error instanceof Error && error.name === "AbortError") return new EmbedError("aborted", message, { cause: error });
   return new EmbedError(fallbackCode, message, { cause: error });
 }
 
@@ -303,15 +297,7 @@ function isDimensionMismatchError(error: unknown): boolean {
   return error instanceof Error && /Embedding dimension mismatch/i.test(error.message);
 }
 
-function getExistingVecTableDimensions(db: Database): number | null {
-  const row = db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get() as { sql?: string } | undefined | null;
-  if (!row?.sql) return null;
-  if (!row.sql.includes("hash_seq") || !row.sql.includes("distance_metric=cosine")) return null;
-  const match = row.sql.match(/float\[(\d+)\]/);
-  if (!match?.[1]) return null;
-  const dims = Number.parseInt(match[1], 10);
-  return Number.isFinite(dims) && dims > 0 ? dims : null;
-}
+const LEGACY_VEC_TABLE_REQUIRED_SUBSTRINGS = ["hash_seq", "distance_metric=cosine"] as const;
 
 function hasModelVectorsInDb(db: Database, model: string): boolean {
   try {
@@ -431,7 +417,7 @@ async function computeDocumentChunkBudget(
   title: string,
   body: string,
   embedModelUri: string,
-  chunkStrategy: EmbedJobChunkStrategy,
+  chunkStrategy: ChunkStrategy,
   defaultSizeTokens: number,
   defaultOverlapTokens: number,
   defaultWindowTokens: number,
@@ -624,7 +610,7 @@ export async function runEmbedJob(
     if (!options?.force && existingSpace) {
       // A -> B -> A model switch (Astra #9): reconcile legacy content_vectors / vectors_vec
       // to match the already-complete active ledger space for unblock-memory & qmd doctor.
-      const existingLegacyDims = getExistingVecTableDimensions(db);
+      const existingLegacyDims = getVecTableDimensions(db, "vectors_vec", { requiredSubstrings: LEGACY_VEC_TABLE_REQUIRED_SUBSTRINGS });
       if (
         existingLegacyDims !== null
         && existingLegacyDims !== existingSpace.dimensions
@@ -1000,7 +986,7 @@ export async function runEmbedJob(
       // Astra #4: Only skip live dimension probing on incremental runs when NEITHER
       // `force: true` NOR a chunk-strategy change is pending, AND existing space/vec
       // dimensions are already verified for this exact space/model.
-      const existingDims = getExistingVecTableDimensions(db);
+      const existingDims = getVecTableDimensions(db, "vectors_vec", { requiredSubstrings: LEGACY_VEC_TABLE_REQUIRED_SUBSTRINGS });
       const canReuseExistingDims = !forceClearPending && strategyPersisted && (
         (existingSpace !== null && (existingDims === null || existingDims === existingSpace.dimensions))
         || (
@@ -1778,7 +1764,7 @@ export async function runEmbedJob(
       if (noOtherCollectionsBlocked && deps.getPendingEmbeddingDocs(undefined, model, chunkStrategy).length === 0) {
         const prunedSpaces = pruneSupersededDimensionSpaces(db, finalizedSpace.id, model, spaceFp);
         if (prunedSpaces > 0 || isDimensionMigrationForce) {
-          const legacyDims = getExistingVecTableDimensions(db);
+          const legacyDims = getVecTableDimensions(db, "vectors_vec", { requiredSubstrings: LEGACY_VEC_TABLE_REQUIRED_SUBSTRINGS });
           if (legacyDims !== null && legacyDims !== finalizedSpace.dimensions) {
             db.exec(`DROP TABLE IF EXISTS vectors_vec`);
           }

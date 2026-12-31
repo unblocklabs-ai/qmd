@@ -364,6 +364,28 @@ export function isLocalConfigTrustOptedIn(env: NodeJS.ProcessEnv = process.env):
   return isTruthyEnv(env.QMD_TRUST_LOCAL_CONFIG) || isTruthyEnv(env.QMD_TRUST_UPDATE_HOOKS);
 }
 
+function decideGate(options: {
+  configPath: string;
+  hasGatedSurface: boolean;
+  digest: string;
+  hooks: UpdateHook[];
+  isInteractive: boolean;
+  env?: NodeJS.ProcessEnv;
+  trustedCheck?: (configPath: string, digest: string) => boolean;
+}): HookGateDecision {
+  const env = options.env ?? process.env;
+  const frozenUpdateCommands = freezeUpdateCommands(options.hooks);
+
+  if (!options.hasGatedSurface) return { action: "run", digest: options.digest, frozenUpdateCommands };
+  if (isLocalConfigTrustOptedIn(env)) return { action: "run", digest: options.digest, frozenUpdateCommands };
+  if (!isLocalConfigPath(options.configPath)) return { action: "run", digest: options.digest, frozenUpdateCommands };
+
+  const trusted = options.trustedCheck ?? isTrusted;
+  if (trusted(options.configPath, options.digest)) return { action: "run", digest: options.digest, frozenUpdateCommands };
+
+  return { action: options.isInteractive ? "prompt" : "skip", digest: options.digest, frozenUpdateCommands };
+}
+
 /**
  * Decide what to do with a config's `update:` hooks.
  *
@@ -378,20 +400,11 @@ export function decideHookGate(options: {
   env?: NodeJS.ProcessEnv;
   trustedCheck?: (configPath: string, digest: string) => boolean;
 }): HookGateDecision {
-  const env = options.env ?? process.env;
-  const digest = hookDigest(options.hooks);
-  const frozenUpdateCommands = freezeUpdateCommands(options.hooks);
-
-  if (options.hooks.length === 0) return { action: "run", digest, frozenUpdateCommands };
-  if (isTruthyEnv(env.QMD_TRUST_UPDATE_HOOKS) || isTruthyEnv(env.QMD_TRUST_LOCAL_CONFIG)) {
-    return { action: "run", digest, frozenUpdateCommands };
-  }
-  if (!isLocalConfigPath(options.configPath)) return { action: "run", digest, frozenUpdateCommands };
-
-  const trusted = options.trustedCheck ?? isTrusted;
-  if (trusted(options.configPath, digest)) return { action: "run", digest, frozenUpdateCommands };
-
-  return { action: options.isInteractive ? "prompt" : "skip", digest, frozenUpdateCommands };
+  return decideGate({
+    ...options,
+    hasGatedSurface: options.hooks.length > 0,
+    digest: hookDigest(options.hooks),
+  });
 }
 
 /**
@@ -410,17 +423,14 @@ export function decideLocalConfigGate(options: {
   env?: NodeJS.ProcessEnv;
   trustedCheck?: (configPath: string, digest: string) => boolean;
 }): LocalConfigGateDecision {
-  const env = options.env ?? process.env;
-  const digest = sensitiveDigest(options.snapshot, options.configPath, options.builtins);
-  const frozenUpdateCommands = freezeUpdateCommands(options.snapshot.hooks);
   const gated = gatedItems(options.configPath, options.snapshot, options.builtins);
-
-  if (!hasGatedItems(gated)) return { action: "run", digest, frozenUpdateCommands };
-  if (isLocalConfigTrustOptedIn(env)) return { action: "run", digest, frozenUpdateCommands };
-  if (!isLocalConfigPath(options.configPath)) return { action: "run", digest, frozenUpdateCommands };
-
-  const trusted = options.trustedCheck ?? isTrusted;
-  if (trusted(options.configPath, digest)) return { action: "run", digest, frozenUpdateCommands };
-
-  return { action: options.isInteractive ? "prompt" : "skip", digest, frozenUpdateCommands };
+  return decideGate({
+    configPath: options.configPath,
+    hasGatedSurface: hasGatedItems(gated),
+    digest: sensitiveDigest(options.snapshot, options.configPath, options.builtins),
+    hooks: options.snapshot.hooks,
+    isInteractive: options.isInteractive,
+    env: options.env,
+    trustedCheck: options.trustedCheck,
+  });
 }

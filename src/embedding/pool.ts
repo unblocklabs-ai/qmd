@@ -126,26 +126,20 @@ export class EmbeddingContextPool<TContext extends EmbedPoolContext = EmbedPoolC
     await disposeContext(entry.context);
   }
 
-  /**
-   * Atomically acquire a leased solo context and execute `fn`.
-   *
-   * Increments `entry.inUse` synchronously BEFORE `scalePromise` resolves or control
-   * yields, guaranteeing that a concurrent `ensurePool()` scaling up on CPU cannot
-   * dispose the solo context until `fn` completes and releases its lease.
-   */
-  async withSoloContextLease<T>(
+  private async acquireSoloInternal(
     create: (threads: number) => Promise<TContext>,
     soloThreads: number,
-    fn: (context: TContext) => Promise<T>,
-    disposeContext: (context: TContext) => Promise<void> = (ctx) => ctx.dispose(),
-  ): Promise<T> {
-    let leased: { entry: EmbedPoolEntry<TContext>; release: () => void } | null = null;
+    disposeContext: (context: TContext) => Promise<void>,
+    acquireLease: boolean,
+  ): Promise<{ context: TContext; release: () => void }> {
+    const leaseEntry = (entry: EmbedPoolEntry<TContext>): { context: TContext; release: () => void } => ({
+      context: entry.context,
+      release: acquireLease ? this.acquireEntryLease(entry) : () => {},
+    });
 
-    while (!leased) {
+    while (true) {
       if (this.entries.length > 0) {
-        const entry = this.entries[0]!;
-        leased = { entry, release: this.acquireEntryLease(entry) };
-        break;
+        return leaseEntry(this.entries[0]!);
       }
 
       if (this.scalePromise) {
@@ -161,6 +155,7 @@ export class EmbeddingContextPool<TContext extends EmbedPoolContext = EmbedPoolC
       }
 
       const gen = this.poolGeneration;
+      let result: { context: TContext; release: () => void } | null = null;
       const scale = (async () => {
         if (this.entries.length === 0) {
           const context = await create(soloThreads);
@@ -177,10 +172,9 @@ export class EmbeddingContextPool<TContext extends EmbedPoolContext = EmbedPoolC
           };
           this.entries.push(entry);
           // Acquire lease synchronously BEFORE this promise resolves to any waiting ensurePool().
-          leased = { entry, release: this.acquireEntryLease(entry) };
+          result = leaseEntry(entry);
         } else {
-          const entry = this.entries[0]!;
-          leased = { entry, release: this.acquireEntryLease(entry) };
+          result = leaseEntry(this.entries[0]!);
         }
         return this.entries.map((entry) => entry.context);
       })();
@@ -193,11 +187,29 @@ export class EmbeddingContextPool<TContext extends EmbedPoolContext = EmbedPoolC
           this.scalePromise = null;
         }
       }
-    }
 
-    const { entry, release } = leased;
+      if (result) {
+        return result;
+      }
+    }
+  }
+
+  /**
+   * Atomically acquire a leased solo context and execute `fn`.
+   *
+   * Increments `entry.inUse` synchronously BEFORE `scalePromise` resolves or control
+   * yields, guaranteeing that a concurrent `ensurePool()` scaling up on CPU cannot
+   * dispose the solo context until `fn` completes and releases its lease.
+   */
+  async withSoloContextLease<T>(
+    create: (threads: number) => Promise<TContext>,
+    soloThreads: number,
+    fn: (context: TContext) => Promise<T>,
+    disposeContext: (context: TContext) => Promise<void> = (ctx) => ctx.dispose(),
+  ): Promise<T> {
+    const { context, release } = await this.acquireSoloInternal(create, soloThreads, disposeContext, true);
     try {
-      return await fn(entry.context);
+      return await fn(context);
     } finally {
       release();
     }
@@ -213,39 +225,8 @@ export class EmbeddingContextPool<TContext extends EmbedPoolContext = EmbedPoolC
     soloThreads: number,
     disposeContext: (context: TContext) => Promise<void> = (ctx) => ctx.dispose(),
   ): Promise<TContext> {
-    if (this.entries.length > 0) {
-      return this.entries[0]!.context;
-    }
-
-    if (this.scalePromise) {
-      const contexts = await this.scalePromise;
-      if (contexts.length > 0) return contexts[0]!;
-    }
-
-    if (!this.scalePromise) {
-      const gen = this.poolGeneration;
-      this.scalePromise = (async () => {
-        if (this.entries.length === 0) {
-          const context = await create(soloThreads);
-          if (this.poolGeneration !== gen) {
-            await disposeContext(context);
-            throw new EmbedError("backend_unavailable", "Embedding context pool was disposed during scaling");
-          }
-          this.entries.push({ context, threads: soloThreads, inUse: 0, disposed: false, idleWaiters: [] });
-        }
-        return this.entries.map((entry) => entry.context);
-      })();
-    }
-
-    const current = this.scalePromise;
-    try {
-      const contexts = await current;
-      return contexts[0]!;
-    } finally {
-      if (this.scalePromise === current) {
-        this.scalePromise = null;
-      }
-    }
+    const { context } = await this.acquireSoloInternal(create, soloThreads, disposeContext, false);
+    return context;
   }
 
   private async ensurePoolInternal(

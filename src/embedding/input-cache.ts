@@ -330,6 +330,52 @@ export function gcUnreferencedEmbeddingInputs(db: Database): number {
   `).run().changes;
 }
 
+function deleteEmbeddingInputKeys(db: Database, keys: readonly string[]): number {
+  let removed = 0;
+  for (let start = 0; start < keys.length; start += SQL_IN_BATCH_SIZE) {
+    const slice = keys.slice(start, start + SQL_IN_BATCH_SIZE);
+    const placeholders = slice.map(() => "?").join(",");
+    db.prepare(`
+      DELETE FROM document_embedding_inputs
+      WHERE input_key IN (${placeholders})
+    `).run(...slice);
+    removed += db.prepare(`
+      DELETE FROM embedding_inputs
+      WHERE input_key IN (${placeholders})
+    `).run(...slice).changes;
+  }
+  return removed;
+}
+
+function evictExcessEmbeddingInputs(
+  db: Database,
+  maxEntries: number,
+  preferUnreferenced: boolean,
+): number {
+  if (maxEntries <= 0) return 0;
+  const total = (db.prepare(`SELECT COUNT(*) AS count FROM embedding_inputs`).get() as { count: number }).count;
+  const excess = total - maxEntries;
+  if (excess <= 0) return 0;
+
+  const orderBy = preferUnreferenced
+    ? `EXISTS (
+        SELECT 1 FROM document_embedding_inputs dei
+        WHERE dei.input_key = ei.input_key
+      ) ASC,
+      ei.used_at ASC,
+      ei.input_key ASC`
+    : `ei.used_at ASC, ei.input_key ASC`;
+  const victims = db.prepare(`
+    SELECT ei.input_key
+    FROM embedding_inputs ei
+    ORDER BY ${orderBy}
+    LIMIT ?
+  `).all(excess) as Array<{ input_key: string }>;
+
+  if (victims.length === 0) return 0;
+  return deleteEmbeddingInputKeys(db, victims.map(v => v.input_key));
+}
+
 /**
  * Delete every `embedding_inputs` row with zero remaining owners in `document_embedding_inputs`,
  * then enforce `embed.cacheMaxEntries` (0 = unlimited) by evicting oldest rows by `used_at`.
@@ -339,7 +385,7 @@ function gcEmbeddingInputs(db: Database, options?: { maxEntries?: number }): num
   const maxEntries = options?.maxEntries ?? resolveSetting("embed.cacheMaxEntries");
 
   return db.transaction(() => {
-    let removed = db.prepare(`
+    const unreferenced = db.prepare(`
       DELETE FROM embedding_inputs
       WHERE NOT EXISTS (
         SELECT 1 FROM document_embedding_inputs dei
@@ -347,35 +393,7 @@ function gcEmbeddingInputs(db: Database, options?: { maxEntries?: number }): num
       )
     `).run().changes;
 
-    if (maxEntries > 0) {
-      const total = (db.prepare(`SELECT COUNT(*) AS count FROM embedding_inputs`).get() as { count: number }).count;
-      const excess = total - maxEntries;
-      if (excess > 0) {
-        const victims = db.prepare(`
-          SELECT input_key FROM embedding_inputs
-          ORDER BY used_at ASC, input_key ASC
-          LIMIT ?
-        `).all(excess) as Array<{ input_key: string }>;
-
-        if (victims.length > 0) {
-          const keys = victims.map(v => v.input_key);
-          for (let start = 0; start < keys.length; start += SQL_IN_BATCH_SIZE) {
-            const slice = keys.slice(start, start + SQL_IN_BATCH_SIZE);
-            const placeholders = slice.map(() => "?").join(",");
-            db.prepare(`
-              DELETE FROM document_embedding_inputs
-              WHERE input_key IN (${placeholders})
-            `).run(...slice);
-            removed += db.prepare(`
-              DELETE FROM embedding_inputs
-              WHERE input_key IN (${placeholders})
-            `).run(...slice).changes;
-          }
-        }
-      }
-    }
-
-    return removed;
+    return unreferenced + evictExcessEmbeddingInputs(db, maxEntries, false);
   }).immediate();
 }
 
@@ -388,42 +406,7 @@ export function evictEmbeddingInputsToCap(db: Database, options?: { maxEntries?:
   const maxEntries = options?.maxEntries ?? resolveSetting("embed.cacheMaxEntries");
   if (maxEntries <= 0) return 0;
 
-  return db.transaction(() => {
-    const total = (db.prepare(`SELECT COUNT(*) AS count FROM embedding_inputs`).get() as { count: number }).count;
-    const excess = total - maxEntries;
-    if (excess <= 0) return 0;
-
-    // Prefer evicting unreferenced rows first, then oldest referenced rows by used_at.
-    const victims = db.prepare(`
-      SELECT ei.input_key
-      FROM embedding_inputs ei
-      ORDER BY
-        EXISTS (
-          SELECT 1 FROM document_embedding_inputs dei
-          WHERE dei.input_key = ei.input_key
-        ) ASC,
-        ei.used_at ASC,
-        ei.input_key ASC
-      LIMIT ?
-    `).all(excess) as Array<{ input_key: string }>;
-
-    if (victims.length === 0) return 0;
-    let removed = 0;
-    const keys = victims.map(v => v.input_key);
-    for (let start = 0; start < keys.length; start += SQL_IN_BATCH_SIZE) {
-      const slice = keys.slice(start, start + SQL_IN_BATCH_SIZE);
-      const placeholders = slice.map(() => "?").join(",");
-      db.prepare(`
-        DELETE FROM document_embedding_inputs
-        WHERE input_key IN (${placeholders})
-      `).run(...slice);
-      removed += db.prepare(`
-        DELETE FROM embedding_inputs
-        WHERE input_key IN (${placeholders})
-      `).run(...slice).changes;
-    }
-    return removed;
-  }).immediate();
+  return db.transaction(() => evictExcessEmbeddingInputs(db, maxEntries, true)).immediate();
 }
 
 /**

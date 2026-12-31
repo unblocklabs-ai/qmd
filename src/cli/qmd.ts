@@ -10,6 +10,7 @@ import { embedLockPathForDb, tryAcquireEmbedLock, EMBED_LOCK_BUSY_MESSAGE } from
 import { computeEmbeddingSpaceFingerprint } from "../embedding/input-cache.js";
 import { checkLedgerDrift, findEmbedSpace } from "../embedding/ledger.js";
 import { isEmbedError } from "../errors.js";
+import { parseForceCpuValue } from "../settings.js";
 import { fileURLToPath } from "url";
 import { basename, dirname, join as pathJoin, relative as relativePath, resolve as pathResolve } from "path";
 import { parseArgs } from "util";
@@ -110,6 +111,7 @@ import {
 } from "../collections.js";
 import {
   decideLocalConfigGate,
+  extractSensitiveSnapshot,
   gatedItems,
   hasGatedItems,
   hookDigest,
@@ -125,6 +127,7 @@ import {
   type GatedItems,
   type SensitiveSnapshot,
 } from "../trust.js";
+import { cosineSimilarity } from "../semantic-chunking.js";
 
 // NOTE: enableProductionMode() is intentionally NOT called at module scope here.
 // Importing this module for its exports (e.g. buildEditorUri, termLink from
@@ -410,8 +413,7 @@ function initLocalIndex(): void {
 }
 
 function isForceCpuEnabled(): boolean {
-  const value = process.env.QMD_FORCE_CPU;
-  return !!value && !["false", "off", "none", "disable", "disabled", "0"].includes(value.trim().toLowerCase());
+  return parseForceCpuValue(process.env.QMD_FORCE_CPU) === true;
 }
 
 function configuredGpuModeLabel(): string {
@@ -654,26 +656,6 @@ function builtinModels(): BuiltinModels {
   };
 }
 
-/**
- * Gated surface of the active YAML: hooks, collection paths, models.
- * Read from the YAML rather than the synced SQLite copy so `qmd trust`
- * and `qmd update` always digest the same set.
- */
-function collectSensitiveSnapshot(config: CollectionConfig = loadConfig()): SensitiveSnapshot {
-  const filesystemCollections = Object.entries(config.collections ?? {}).filter(([, col]) => !col.projected);
-  return {
-    hooks: filesystemCollections
-      .filter(([, col]) => !!col.update)
-      .map(([name, col]) => ({ collection: name, command: col.update! })),
-    paths: filesystemCollections.flatMap(([name, col]) => col.path === undefined ? [] : [{ collection: name, path: col.path }]),
-    models: {
-      embed: config.models?.embed,
-      rerank: config.models?.rerank,
-      generate: config.models?.generate,
-    },
-  };
-}
-
 function localConfigDigest(configPath: string, snapshot: SensitiveSnapshot): string {
   return sensitiveDigest(snapshot, configPath, builtinModels());
 }
@@ -687,7 +669,7 @@ function localConfigIsFullyTrusted(): boolean {
   const configPath = getConfigPath();
   if (!isLocalConfigPath(configPath)) return true;
   if (isLocalConfigTrustOptedIn()) return true;
-  const snapshot = collectSensitiveSnapshot();
+  const snapshot = extractSensitiveSnapshot(loadConfig());
   const gated = localConfigGated(configPath, snapshot);
   if (!hasGatedItems(gated)) return true;
   return isTrusted(configPath, localConfigDigest(configPath, snapshot));
@@ -697,7 +679,7 @@ function localConfigIsFullyTrusted(): boolean {
 function trustCurrentConfig(): void {
   const configPath = getConfigPath();
   if (!isLocalConfigPath(configPath)) return;
-  recordTrust(configPath, localConfigDigest(configPath, collectSensitiveSnapshot()));
+  recordTrust(configPath, localConfigDigest(configPath, extractSensitiveSnapshot(loadConfig())));
 }
 
 /** Ask the user a yes/no question. Only called when stdin and stdout are TTYs. */
@@ -748,7 +730,7 @@ type LocalConfigTrustResolution = {
 async function resolveLocalConfigTrust(): Promise<LocalConfigTrustResolution> {
   const configPath = getConfigPath();
   const config = loadConfig();
-  const snapshot = collectSensitiveSnapshot(config);
+  const snapshot = extractSensitiveSnapshot(config);
   const digest = localConfigDigest(configPath, snapshot);
   const gated = localConfigGated(configPath, snapshot);
   if (!hasGatedItems(gated)) {
@@ -828,7 +810,7 @@ function manageTrust(subcommand?: string): void {
     return;
   }
 
-  const snapshot = collectSensitiveSnapshot();
+  const snapshot = extractSensitiveSnapshot(loadConfig());
   const gated = localConfigGated(configPath, snapshot);
   if (!hasGatedItems(gated)) {
     console.log(`${c.dim}${configPath} defines no update commands, out-of-project collection paths, or custom models. Nothing to trust.${c.reset}`);
@@ -858,8 +840,8 @@ async function updateCollections(): Promise<void> {
   // update hooks and collection paths did not change vs the trust-verified
   // snapshot, then freeze the post-getStore raw file bytes + digest for
   // mid-run hook tampering detection.
-  const preStoreSnapshot = collectSensitiveSnapshot(trust.config);
-  const postStoreSnapshot = collectSensitiveSnapshot();
+  const preStoreSnapshot = extractSensitiveSnapshot(trust.config);
+  const postStoreSnapshot = extractSensitiveSnapshot(loadConfig());
   const preStorePaths = JSON.stringify(preStoreSnapshot.paths.map(p => [p.collection, p.path]).sort());
   const postStorePaths = JSON.stringify(postStoreSnapshot.paths.map(p => [p.collection, p.path]).sort());
   if (
@@ -900,7 +882,7 @@ async function updateCollections(): Promise<void> {
     if (frozenCol?.update && hooksAllowed) {
       const integrity = verifyConfigHookFreeze(
         hookFreeze,
-        () => localConfigDigest(configPath, collectSensitiveSnapshot()),
+        () => localConfigDigest(configPath, extractSensitiveSnapshot(loadConfig())),
       );
       if (!integrity.ok) {
         console.error(`${c.yellow}✗ Refusing to run update command for '${col.name}': ${integrity.reason}.${c.reset}`);
@@ -3302,20 +3284,18 @@ function decodeStoredEmbedding(bytes: Uint8Array): Float32Array {
   return new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
 }
 
+function hasNonZeroComponent(values: ArrayLike<number>): boolean {
+  for (let i = 0; i < values.length; i++) {
+    if ((values[i] ?? 0) !== 0) return true;
+  }
+  return false;
+}
+
 function cosineDistance(a: ArrayLike<number>, b: ArrayLike<number>): number {
   if (a.length !== b.length || a.length === 0) return Number.POSITIVE_INFINITY;
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < a.length; i++) {
-    const av = a[i] ?? 0;
-    const bv = b[i] ?? 0;
-    dot += av * bv;
-    normA += av * av;
-    normB += bv * bv;
-  }
-  if (normA === 0 || normB === 0) return Number.POSITIVE_INFINITY;
-  return 1 - (dot / (Math.sqrt(normA) * Math.sqrt(normB)));
+  // Guard before cosineSimilarity(), which returns 0 (not Infinity) for zero-norm vectors.
+  if (!hasNonZeroComponent(a) || !hasNonZeroComponent(b)) return Number.POSITIVE_INFINITY;
+  return 1 - cosineSimilarity(a, b);
 }
 
 type CachedModelInspection = {

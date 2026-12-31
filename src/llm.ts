@@ -16,7 +16,11 @@ import {
   DEFAULT_EXPAND_CONTEXT_SIZE,
   DEFAULT_RERANK_CONTEXT_SIZE,
   isLlmDisabled,
+  parseForceCpuValue,
+  parseLlamaGpuValue,
+  parseParallelismValue,
   resolveSetting,
+  type LlamaGpuSetting,
 } from "./settings.js";
 import { EmbeddingContextPool, runWorkStealingQueue } from "./embedding/pool.js";
 
@@ -1055,7 +1059,7 @@ export type LlamaCppConfig = {
 // Default inactivity timeout: 5 minutes (keep models warm during typical search sessions)
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
 
-export type LlamaGpuMode = "auto" | "metal" | "vulkan" | "cuda" | false;
+export type LlamaGpuMode = LlamaGpuSetting;
 
 type ParallelismOptions = {
   gpu: string | false;
@@ -1065,15 +1069,14 @@ type ParallelismOptions = {
 };
 
 export function resolveParallelismOverride(envValue = process.env.QMD_EMBED_PARALLELISM): number | undefined {
-  const normalized = envValue?.trim() ?? "";
-  if (!normalized || normalized.toLowerCase() === "auto") return undefined;
-
-  const parsed = Number(normalized);
-  if (!Number.isInteger(parsed) || parsed < 1) {
+  const trimmed = envValue?.trim();
+  if (!trimmed) return undefined;
+  const parsed = parseParallelismValue(trimmed);
+  if (parsed === "auto") return undefined;
+  if (parsed === undefined) {
     process.stderr.write(`QMD Warning: invalid QMD_EMBED_PARALLELISM="${envValue}", using automatic parallelism.\n`);
     return undefined;
   }
-
   return parsed;
 }
 
@@ -1160,15 +1163,14 @@ export function resolveLlamaGpuMode(
   envValue = process.env.QMD_LLAMA_GPU,
   forceCpuValue = process.env.QMD_FORCE_CPU
 ): LlamaGpuMode {
-  const forceCpu = forceCpuValue?.trim().toLowerCase() ?? "";
-  if (forceCpu && !["false", "off", "none", "disable", "disabled", "0"].includes(forceCpu)) {
+  if (parseForceCpuValue(forceCpuValue) === true) {
     return false;
   }
 
-  const normalized = envValue?.trim().toLowerCase() ?? "";
-  if (!normalized) return "auto";
-  if (["false", "off", "none", "disable", "disabled", "0"].includes(normalized)) return false;
-  if (normalized === "metal" || normalized === "vulkan" || normalized === "cuda") return normalized;
+  const trimmed = envValue?.trim();
+  if (!trimmed) return "auto";
+  const parsed = parseLlamaGpuValue(trimmed);
+  if (parsed !== undefined) return parsed;
 
   process.stderr.write(`QMD Warning: invalid QMD_LLAMA_GPU="${envValue}", using auto GPU selection.\n`);
   return "auto";
@@ -1582,34 +1584,48 @@ export class LlamaCpp implements LLM {
     return modelPath;
   }
 
-  /**
-   * Load embedding model (lazy)
-   */
-  private async ensureEmbedModel(): Promise<LlamaModel> {
-    if (this.embedModel) {
-      return this.embedModel;
+  private async loadModelOnce(
+    modelKey: "embedModel" | "generateModel" | "rerankModel",
+    promiseKey: "embedModelLoadPromise" | "generateModelLoadPromise" | "rerankModelLoadPromise",
+    modelUri: string,
+    onLoaded?: (modelPath: string) => void,
+  ): Promise<LlamaModel> {
+    if (this[modelKey]) {
+      return this[modelKey];
     }
-    if (this.embedModelLoadPromise) {
-      return await this.embedModelLoadPromise;
+    if (this[promiseKey]) {
+      return await this[promiseKey];
     }
 
-    this.embedModelLoadPromise = (async () => {
+    const loadPromise = (async () => {
       const llama = await this.ensureLlama();
-      const modelPath = await this.resolveModel(this.embedModelUri);
+      const modelPath = await this.resolveModel(modelUri);
       const model = await llama.loadModel(this.modelLoadOptions(modelPath));
-      this.embedModel = model;
-      this.embedModelPath = modelPath;
+      this[modelKey] = model;
+      onLoaded?.(modelPath);
       // Model loading counts as activity - ping to keep alive
       this.touchActivity();
       return model;
     })();
 
+    this[promiseKey] = loadPromise;
     try {
-      return await this.embedModelLoadPromise;
+      return await loadPromise;
     } finally {
       // Keep the resolved model cached; clear only the in-flight promise.
-      this.embedModelLoadPromise = null;
+      if (this[promiseKey] === loadPromise) {
+        this[promiseKey] = null;
+      }
     }
+  }
+
+  /**
+   * Load embedding model (lazy)
+   */
+  private async ensureEmbedModel(): Promise<LlamaModel> {
+    return this.loadModelOnce("embedModel", "embedModelLoadPromise", this.embedModelUri, (modelPath) => {
+      this.embedModelPath = modelPath;
+    });
   }
 
   /**
@@ -1803,58 +1819,16 @@ export class LlamaCpp implements LLM {
    * Load generation model (lazy) - context is created fresh per call
    */
   private async ensureGenerateModel(): Promise<LlamaModel> {
-    if (!this.generateModel) {
-      if (this.generateModelLoadPromise) {
-        return await this.generateModelLoadPromise;
-      }
-
-      this.generateModelLoadPromise = (async () => {
-        const llama = await this.ensureLlama();
-        const modelPath = await this.resolveModel(this.generateModelUri);
-        const model = await llama.loadModel(this.modelLoadOptions(modelPath));
-        this.generateModel = model;
-        return model;
-      })();
-
-      try {
-        await this.generateModelLoadPromise;
-      } finally {
-        this.generateModelLoadPromise = null;
-      }
-    }
+    const model = await this.loadModelOnce("generateModel", "generateModelLoadPromise", this.generateModelUri);
     this.touchActivity();
-    if (!this.generateModel) {
-      throw new Error("Generate model not loaded");
-    }
-    return this.generateModel;
+    return model;
   }
 
   /**
    * Load rerank model (lazy)
    */
   private async ensureRerankModel(): Promise<LlamaModel> {
-    if (this.rerankModel) {
-      return this.rerankModel;
-    }
-    if (this.rerankModelLoadPromise) {
-      return await this.rerankModelLoadPromise;
-    }
-
-    this.rerankModelLoadPromise = (async () => {
-      const llama = await this.ensureLlama();
-      const modelPath = await this.resolveModel(this.rerankModelUri);
-      const model = await llama.loadModel(this.modelLoadOptions(modelPath));
-      this.rerankModel = model;
-      // Model loading counts as activity - ping to keep alive
-      this.touchActivity();
-      return model;
-    })();
-
-    try {
-      return await this.rerankModelLoadPromise;
-    } finally {
-      this.rerankModelLoadPromise = null;
-    }
+    return this.loadModelOnce("rerankModel", "rerankModelLoadPromise", this.rerankModelUri);
   }
 
   /**
@@ -2776,14 +2750,7 @@ export async function withLLMSession<T>(
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
-  const manager = getSessionManagerForLlm(getDefaultLlamaCpp());
-  const session = new LLMSession(manager, options);
-
-  try {
-    return await fn(session);
-  } finally {
-    session.release();
-  }
+  return withLLMSessionForLlm(getDefaultLlamaCpp(), fn, options);
 }
 
 /**

@@ -11,7 +11,7 @@
 export type SqliteSynchronousMode = "OFF" | "NORMAL" | "FULL" | "EXTRA";
 export type ChangeDetectionMode = "stat" | "hash";
 type EmbedParallelismSetting = "auto" | number;
-type LlamaGpuSetting = "auto" | "metal" | "vulkan" | "cuda" | false;
+export type LlamaGpuSetting = "auto" | "metal" | "vulkan" | "cuda" | false;
 
 export interface SettingValues {
   "embed.maxDurationMs": number;
@@ -78,6 +78,8 @@ interface SettingDefinition<K extends SettingKey> {
 
 const TRUTHY_BOOLS = new Set(["1", "true", "yes", "on"]);
 const FALSY_BOOLS = new Set(["0", "false", "no", "off", "none", "disable", "disabled", "skip"]);
+// Runtime GPU/CPU disable tokens matching resolveLlamaGpuMode() & `qmd doctor` (excludes "no"/"skip").
+const GPU_DISABLED_TOKENS = new Set(["0", "false", "off", "none", "disable", "disabled"]);
 const SQLITE_SYNC_MODES = new Set<SqliteSynchronousMode>(["OFF", "NORMAL", "FULL", "EXTRA"]);
 const CHANGE_DETECTION_MODES = new Set<ChangeDetectionMode>(["stat", "hash"]);
 
@@ -161,11 +163,10 @@ function parseBooleanFlag(env: NodeJS.ProcessEnv, names: readonly string[]): boo
   return undefined;
 }
 
-function parseForceCpuFlag(env: NodeJS.ProcessEnv, names: readonly string[]): boolean | undefined {
-  const raw = readFirstEnv(env, names);
-  if (raw === undefined) return undefined;
-  const normalized = raw.toLowerCase();
-  return !FALSY_BOOLS.has(normalized);
+export function parseForceCpuValue(raw: string | undefined): boolean | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  return !GPU_DISABLED_TOKENS.has(trimmed.toLowerCase());
 }
 
 function parseStrictOneFlag(env: NodeJS.ProcessEnv, names: readonly string[]): boolean | undefined {
@@ -174,20 +175,20 @@ function parseStrictOneFlag(env: NodeJS.ProcessEnv, names: readonly string[]): b
   return raw === "1";
 }
 
-function parseParallelism(env: NodeJS.ProcessEnv, names: readonly string[]): EmbedParallelismSetting | undefined {
-  const raw = readFirstEnv(env, names);
-  if (raw === undefined) return undefined;
-  if (raw.toLowerCase() === "auto") return "auto";
-  const parsed = Number(raw);
+export function parseParallelismValue(raw: string | undefined): EmbedParallelismSetting | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.toLowerCase() === "auto") return "auto";
+  const parsed = Number(trimmed);
   if (!Number.isInteger(parsed) || parsed < 1) return undefined;
   return parsed;
 }
 
-function parseLlamaGpu(env: NodeJS.ProcessEnv, names: readonly string[]): LlamaGpuSetting | undefined {
-  const raw = readFirstEnv(env, names);
-  if (raw === undefined) return undefined;
-  const normalized = raw.toLowerCase();
-  if (FALSY_BOOLS.has(normalized)) return false;
+export function parseLlamaGpuValue(raw: string | undefined): LlamaGpuSetting | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const normalized = trimmed.toLowerCase();
+  if (GPU_DISABLED_TOKENS.has(normalized)) return false;
   if (normalized === "auto" || normalized === "metal" || normalized === "vulkan" || normalized === "cuda") {
     return normalized;
   }
@@ -260,7 +261,7 @@ const SETTINGS_REGISTRY: { readonly [K in SettingKey]: SettingDefinition<K> } = 
     envVar: "QMD_EMBED_PARALLELISM",
     defaultValue: "auto",
     description: "Embedding context pool parallelism ('auto' or positive integer).",
-    parseEnv: (env) => parseParallelism(env, ["QMD_EMBED_PARALLELISM"]),
+    parseEnv: (env) => parseParallelismValue(readFirstEnv(env, ["QMD_EMBED_PARALLELISM"])),
   }),
   "embed.contextSize": defineSetting({
     key: "embed.contextSize",
@@ -424,14 +425,14 @@ const SETTINGS_REGISTRY: { readonly [K in SettingKey]: SettingDefinition<K> } = 
     envVar: "QMD_LLAMA_GPU",
     defaultValue: "auto",
     description: "Preferred llama.cpp GPU backend (auto, metal, vulkan, cuda, or false).",
-    parseEnv: (env) => parseLlamaGpu(env, ["QMD_LLAMA_GPU"]),
+    parseEnv: (env) => parseLlamaGpuValue(readFirstEnv(env, ["QMD_LLAMA_GPU"])),
   }),
   "llm.forceCpu": defineSetting({
     key: "llm.forceCpu",
     envVar: "QMD_FORCE_CPU",
     defaultValue: false,
     description: "Force CPU execution without GPU backend probing.",
-    parseEnv: (env) => parseForceCpuFlag(env, ["QMD_FORCE_CPU"]),
+    parseEnv: (env) => parseForceCpuValue(readFirstEnv(env, ["QMD_FORCE_CPU"])),
   }),
   "llm.metalKeepResidency": defineSetting({
     key: "llm.metalKeepResidency",

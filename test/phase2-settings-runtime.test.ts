@@ -541,9 +541,22 @@ describe("P2 EmbeddingRuntime pool, work-stealing, model identity, and typed err
     const tooLongErr = new Error("input exceeds context size");
 
     expect(classifyEmbedError(loadErr, "load")).toMatchObject({ code: "backend_unavailable", cause: loadErr });
+    expect(classifyEmbedError(new Error("Failed to load model: tensor size mismatch"), "load").code).toBe("backend_unavailable");
     expect(classifyEmbedError(inferErr, "inference")).toMatchObject({ code: "input_rejected", cause: inferErr });
     expect(classifyEmbedError(disposedErr, "inference")).toMatchObject({ code: "backend_unavailable", cause: disposedErr });
     expect(classifyEmbedError(tooLongErr, "inference")).toMatchObject({ code: "input_too_long", cause: tooLongErr });
+
+    // GPU/CPU env parsing preserves exact legacy token semantics for "no"/"skip".
+    const { resolveLlamaGpuMode } = await import("../src/llm.js");
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      expect(resolveLlamaGpuMode(undefined, "no")).toBe(false);
+      expect(resolveLlamaGpuMode(undefined, "skip")).toBe(false);
+      expect(resolveLlamaGpuMode("no", "0")).toBe("auto");
+      expect(resolveLlamaGpuMode("skip", "0")).toBe("auto");
+    } finally {
+      stderrSpy.mockRestore();
+    }
 
     // Real runtime: inference throw in embedStrict -> input_rejected; load throw -> backend_unavailable.
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
