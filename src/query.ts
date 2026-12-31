@@ -1,4 +1,3 @@
-import { getDefaultLlamaCpp } from "./llm.js";
 import { randomUUID } from "node:crypto";
 import { EmbedError, QmdError, isEmbedError } from "./errors.js";
 import {
@@ -11,6 +10,7 @@ import {
   chunkDocumentAsync,
   getEmbeddingChunkStrategy,
   getEmbeddingFingerprint,
+  getStoreEmbedModel,
   getStoredChunkSpans,
   hasVectorIndex,
   normalizeCjkForFTS,
@@ -120,7 +120,7 @@ export async function discoverCandidates(store: Store, options: CandidateDiscove
     if (!hasVectorIndex(store.db)) return [];
     options.hooks?.onEmbedStart?.(1);
     const start = performance.now();
-    const embedModel = (store.llm ?? getDefaultLlamaCpp()).embedModelName;
+    const embedModel = getStoreEmbedModel(store);
     let hits: Awaited<ReturnType<Store["searchVec"]>>;
     const notifyDegraded = options.onDegraded
       ? (error: EmbedError) => options.onDegraded!({ lane: "vec", error })
@@ -137,15 +137,9 @@ export async function discoverCandidates(store: Store, options: CandidateDiscove
         );
     } catch (error) {
       if (options.signal?.aborted) throw error;
-      if (!notifyDegraded) throw error;
-      const embedError = isEmbedError(error)
-        ? error
-        : new EmbedError(
-            error instanceof Error && error.name === "AbortError" ? "aborted" : "backend_unavailable",
-            error instanceof Error ? error.message : String(error),
-            { cause: error },
-          );
-      notifyDegraded(embedError);
+      if (!isEmbedError(error)) throw error;
+      if (error.code === "aborted" || error.code === "model_mismatch") throw error;
+      notifyDegraded?.(error);
       hits = [];
     }
     options.signal?.throwIfAborted();
@@ -165,7 +159,7 @@ export async function discoverCandidates(store: Store, options: CandidateDiscove
     const collections = collectionSelection.kind === "selected" ? collectionSelection.names : undefined;
     const marker = `qmd-match-${randomUUID()}`;
     const rows = searchRankedFTS(store.db, terms, options.limit, collections, effectiveAllowedPaths, marker);
-    const embedModel = (store.llm ?? getDefaultLlamaCpp()).embedModelName;
+    const embedModel = getStoreEmbedModel(store);
     const embedFingerprint = getEmbeddingFingerprint(embedModel, getEmbeddingChunkStrategy(store.db));
     for (const [rank, row] of rows.entries()) {
       options.signal?.throwIfAborted();
@@ -191,7 +185,7 @@ export async function discoverCandidates(store: Store, options: CandidateDiscove
   return [...candidates.values()];
 }
 
-/** Shared query implementation for CLI, MCP and SDK. vsearch does not call this. */
+/** Decision-model query implementation for the SDK (`store.search()`). CLI `vsearch` does not call this; CLI `query`/`search` and MCP `query` have been removed. */
 export async function decisionQuery(store: Store, query: string, options: HybridQueryOptions = {},
   searches?: readonly RetrievalQuery[]): Promise<HybridQueryResult[]> {
   const limit = options.limit ?? 10;

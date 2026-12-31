@@ -9,6 +9,7 @@ import { isQmdMcpPid, mcpDaemonStateFiles } from "./mcp-pid.js";
 import { embedLockPathForDb, tryAcquireEmbedLock, EMBED_LOCK_BUSY_MESSAGE } from "./embed-lock.js";
 import { computeEmbeddingSpaceFingerprint } from "../embedding/input-cache.js";
 import { checkLedgerDrift, findEmbedSpace } from "../embedding/ledger.js";
+import { isEmbedError } from "../errors.js";
 import { fileURLToPath } from "url";
 import { basename, dirname, join as pathJoin, relative as relativePath, resolve as pathResolve } from "path";
 import { parseArgs } from "util";
@@ -76,7 +77,7 @@ import {
   type ReindexResult,
   type ChunkStrategy,
 } from "../store.js";
-import { disposeDefaultLlamaCpp, getDefaultLlamaCpp, setDefaultLlamaCpp, LlamaCpp, withLLMSession, pullModels, DEFAULT_MODEL_CACHE_DIR, resolveEmbedModel, resolveGenerateModel, resolveRerankModel, resolveModels, resolveHfEndpoint, inspectGgufFile, isDarwinMetalMitigationActive } from "../llm.js";
+import { disposeDefaultLlamaCpp, getDefaultLlamaCpp, setDefaultLlamaCpp, LlamaCpp, SessionReleasedError, withLLMSession, pullModels, DEFAULT_MODEL_CACHE_DIR, resolveEmbedModel, resolveGenerateModel, resolveRerankModel, resolveModels, resolveHfEndpoint, inspectGgufFile, isDarwinMetalMitigationActive } from "../llm.js";
 import {
   formatSearchResults,
   formatDocuments,
@@ -223,11 +224,6 @@ function setIndexName(name: string | null): void {
   closeDb();
 }
 
-function ensureVecTable(_db: Database, dimensions: number): void {
-  // Store owns the DB; ignore `_db` and ensure vec table on the active store
-  getStore().ensureVecTable(dimensions);
-}
-
 // Terminal colors (respects NO_COLOR env)
 const useColor = !process.env.NO_COLOR && process.stdout.isTTY;
 const c = {
@@ -354,43 +350,6 @@ function checkIndexHealth(db: Database, model: string = resolveEmbedModelForCli(
   }
 }
 
-// Compute unique display path for a document
-// Always include at least parent folder + filename, add more parent dirs until unique
-function computeDisplayPath(
-  filepath: string,
-  collectionPath: string,
-  existingPaths: Set<string>
-): string {
-  // Get path relative to collection (include collection dir name)
-  const collectionDir = collectionPath.replace(/\/$/, '');
-  const collectionName = collectionDir.split('/').pop() || '';
-
-  let relativePath: string;
-  if (filepath.startsWith(collectionDir + '/')) {
-    // filepath is under collection: use collection name + relative path
-    relativePath = collectionName + filepath.slice(collectionDir.length);
-  } else {
-    // Fallback: just use the filepath
-    relativePath = filepath;
-  }
-
-  const parts = relativePath.split('/').filter(p => p.length > 0);
-
-  // Always include at least parent folder + filename (minimum 2 parts if available)
-  // Then add more parent dirs until unique
-  const minParts = Math.min(2, parts.length);
-  for (let i = parts.length - minParts; i >= 0; i--) {
-    const candidate = parts.slice(i).join('/');
-    if (!existingPaths.has(candidate)) {
-      return candidate;
-    }
-  }
-
-  // Absolute fallback: use full path (should be unique)
-  return filepath;
-}
-
-
 function formatTimeAgo(date: Date): string {
   const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
   if (seconds < 60) return `${seconds}s ago`;
@@ -400,11 +359,6 @@ function formatTimeAgo(date: Date): string {
   if (hours < 24) return `${hours}h ago`;
   const days = Math.floor(hours / 24);
   return `${days}d ago`;
-}
-
-function formatMs(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
 }
 
 function formatBytes(bytes: number): string {
@@ -2213,48 +2167,6 @@ async function vectorIndex(
   }
 }
 
-// Sanitize a term for FTS5: remove punctuation except apostrophes
-function sanitizeFTS5Term(term: string): string {
-  // Remove all non-alphanumeric except apostrophes (for contractions like "don't")
-  return term.replace(/[^\w']/g, '').trim();
-}
-
-// Build FTS5 query: phrase-aware with fallback to individual terms
-function buildFTS5Query(query: string): string {
-  // Sanitize the full query for phrase matching
-  const sanitizedQuery = query.replace(/[^\w\s']/g, '').trim();
-
-  const terms = query
-    .split(/\s+/)
-    .map(sanitizeFTS5Term)
-    .filter(term => term.length >= 2); // Skip single chars and empty
-
-  if (terms.length === 0) return "";
-  if (terms.length === 1) return `"${terms[0]!.replace(/"/g, '""')}"`;
-
-  // Strategy: exact phrase OR proximity match OR individual terms
-  // Exact phrase matches rank highest, then close proximity, then any term
-  const phrase = `"${sanitizedQuery.replace(/"/g, '""')}"`;
-  const quotedTerms = terms.map(t => `"${t.replace(/"/g, '""')}"`);
-
-  // FTS5 NEAR syntax: NEAR(term1 term2, distance)
-  const nearPhrase = `NEAR(${quotedTerms.join(' ')}, 10)`;
-  const orTerms = quotedTerms.join(' OR ');
-
-  // Exact phrase > proximity > any term
-  return `(${phrase}) OR (${nearPhrase}) OR (${orTerms})`;
-}
-
-// Normalize BM25 score to 0-1 range using sigmoid
-function normalizeBM25(score: number): number {
-  // BM25 scores are negative in SQLite (lower = better)
-  // Typical range: -15 (excellent) to -2 (weak match)
-  // Map to 0-1 where higher is better
-  const absScore = Math.abs(score);
-  // Sigmoid-ish normalization: maps ~2-15 range to ~0.1-0.95
-  return 1 / (1 + Math.exp(-(absScore - 5) / 3));
-}
-
 type OutputOptions = {
   format: OutputFormat;
   full: boolean;
@@ -2263,11 +2175,8 @@ type OutputOptions = {
   all?: boolean;
   collection?: string | string[];  // Filter by collection name(s)
   lineNumbers?: boolean; // Add line numbers to output
-  explain?: boolean;     // Include retrieval score traces (query only)
-  context?: string;      // Optional context for query expansion
-  candidateLimit?: number;  // Optional cap on deduplicated query candidates
+  explain?: boolean;     // Include retrieval score traces when present
   intent?: string;       // Domain intent for disambiguation
-  skipRerank?: boolean;  // Explicit local-only reciprocal-rank ordering
   chunkStrategy?: ChunkStrategy;  // "regex" (default), "auto", or "semantic"
   noExpand?: boolean;       // vsearch: use only the literal query
   fullPath?: boolean;    // Show realpath instead of qmd:// URI (relative to $PWD when subpath)
@@ -2296,15 +2205,6 @@ function formatScore(score: number): string {
 
 function formatExplainNumber(value: number): string {
   return value.toFixed(4);
-}
-
-// Shorten directory path for display - relative to $HOME (used for context paths, not documents)
-function shortPath(dirpath: string): string {
-  const home = homedir();
-  if (dirpath.startsWith(home)) {
-    return '~' + dirpath.slice(home.length);
-  }
-  return dirpath;
 }
 
 type EmptySearchReason = "no_results" | "min_score";
@@ -2657,7 +2557,7 @@ function logExpansionTree(originalQuery: string, expanded: ExpandedQuery[]): voi
   for (const line of lines) process.stderr.write(line + '\n');
 }
 
-async function vectorSearch(query: string, opts: OutputOptions, _model: string = DEFAULT_EMBED_MODEL): Promise<void> {
+async function vectorSearch(query: string, opts: OutputOptions, _model: string = DEFAULT_EMBED_MODEL): Promise<number> {
   const store = getStore();
 
   // Validate collection filter (supports multiple -c flags)
@@ -2669,31 +2569,47 @@ async function vectorSearch(query: string, opts: OutputOptions, _model: string =
   if (collectionNames !== undefined && collectionNames.length === 0) {
     closeDb();
     printEmptySearchResults(opts.format);
-    return;
+    return 0;
   }
 
   checkIndexHealth(store.db);
 
-  await withLLMSession(async () => {
-    let results = await vectorSearchQuery(store, query, {
+  let totalQueries = 1;
+  const degradedErrors: string[] = [];
+
+  return await withLLMSession(async () => {
+    const results = await vectorSearchQuery(store, query, {
       collection: collectionSearchFilter(collectionNames),
       limit: opts.all ? 500 : (opts.limit || 10),
       minScore: opts.minScore ?? 0.3,
       intent: opts.intent,
       expand: !opts.noExpand,
+      onDegraded: ({ error }) => {
+        degradedErrors.push(error.message);
+      },
       hooks: {
         onExpand: (original, expanded) => {
+          totalQueries = expanded.length + 1;
           logExpansionTree(original, expanded);
-          process.stderr.write(`${c.dim}Searching ${expanded.length + 1} vector queries...${c.reset}\n`);
+          process.stderr.write(`${c.dim}Searching ${totalQueries} vector queries...${c.reset}\n`);
         },
       },
     });
 
     closeDb();
 
+    if (results.length === 0 && degradedErrors.length >= totalQueries) {
+      console.error(`Error: Vector search failed: ${degradedErrors[0]}`);
+      return 1;
+    }
+
+    if (degradedErrors.length > 0) {
+      console.error(`Warning: ${degradedErrors.length}/${totalQueries} vector query variants failed to embed (${degradedErrors[0]}).`);
+    }
+
     if (results.length === 0) {
       printEmptySearchResults(opts.format);
-      return;
+      return 0;
     }
 
     outputResults(results.map(r => ({
@@ -2707,6 +2623,7 @@ async function vectorSearch(query: string, opts: OutputOptions, _model: string =
       chunkPos: r.chunkPos,
       chunkLen: r.chunkLen,
     })), query, { ...opts, limit: results.length });
+    return 0;
   }, { maxDuration: 10 * 60 * 1000, name: 'vectorSearch' });
 }
 
@@ -2717,9 +2634,6 @@ function parseCLI() {
     options: {
       // Global options
       index: {
-        type: "string",
-      },
-      context: {
         type: "string",
       },
       help: { type: "boolean", short: "h" },
@@ -2751,8 +2665,7 @@ function parseCLI() {
       "max-docs-per-batch": { type: "string" },
       "max-batch-mb": { type: "string" },
       timeout: { type: "string" },  // embed session cap in minutes (0 = no limit; default 30)
-      // Update options
-      pull: { type: "boolean" },  // git pull before update
+      // Model pull / cleanup options
       refresh: { type: "boolean" },
       progress: { type: "boolean" },  // qmd pull: show node-llama-cpp download progress bar
       "dry-run": { type: "boolean" },  // cleanup: report what would be removed
@@ -2760,12 +2673,10 @@ function parseCLI() {
       l: { type: "string" },  // max lines
       from: { type: "string" },  // start line
       "max-bytes": { type: "string" },  // max bytes for multi-get
-      "line-numbers": { type: "boolean" },  // add line numbers to output (search; default on for get/multi-get)
+      "line-numbers": { type: "boolean" },  // add line numbers to output (vsearch; default on for get/multi-get)
       "no-line-numbers": { type: "boolean" },  // disable line numbers for get/multi-get
-      "full-path": { type: "boolean" },  // show on-disk paths instead of qmd:// (get/multi-get/search/query)
-      // Query options
-      "candidate-limit": { type: "string", short: "C" },
-      "no-rerank": { type: "boolean", default: false },
+      "full-path": { type: "boolean" },  // show on-disk paths instead of qmd:// (get/multi-get/vsearch)
+      // Vector search / runtime options
       "no-expand": { type: "boolean", default: false },
       "no-gpu": { type: "boolean", default: false },
       intent: { type: "string" },
@@ -2776,10 +2687,29 @@ function parseCLI() {
       daemon: { type: "boolean" },
       port: { type: "string" },
       host: { type: "string" },
+      // Hidden removed-flag sentinels: consume removed string flags so their
+      // values never corrupt positional query terms, then fail fast below.
+      "candidate-limit": { type: "string", short: "C" },
+      context: { type: "string" },
+      "no-rerank": { type: "boolean" },
+      pull: { type: "boolean" },
     },
     allowPositionals: true,
     strict: false, // Allow unknown options to pass through
   });
+
+  const removedFlagErrors: Array<[boolean, string]> = [
+    [values["candidate-limit"] !== undefined, "Option --candidate-limit (-C) was removed."],
+    [values.context !== undefined, "Option --context was removed; configure context with `qmd context add`."],
+    [Boolean(values["no-rerank"]), "Option --no-rerank was removed."],
+    [Boolean(values.pull), "Option --pull was removed; configure git pulls via `qmd collection update-cmd <name> 'git pull --ff-only'`."],
+  ];
+  for (const [isSet, message] of removedFlagErrors) {
+    if (isSet) {
+      console.error(`Error: ${message}`);
+      process.exit(1);
+    }
+  }
 
   if (values["no-gpu"]) {
     process.env.QMD_FORCE_CPU = "1";
@@ -2836,8 +2766,6 @@ function parseCLI() {
     all: isAll,
     collection: values.collection as string[] | undefined,
     lineNumbers: !!values["line-numbers"],
-    candidateLimit: values["candidate-limit"] ? parseInt(String(values["candidate-limit"]), 10) : undefined,
-    skipRerank: !!values["no-rerank"],
     noExpand: !!values["no-expand"],
     explain: !!values.explain,
     intent: values.intent as string | undefined,
@@ -3287,11 +3215,13 @@ function showHelp(): void {
   console.log("Maintenance:");
   console.log("  qmd init                      - Create a project-local .qmd index");
   console.log("  qmd status                    - View index + collection health");
-  console.log("  qmd update [--pull]           - Re-index collections (optionally git pull first)");
+  console.log("  qmd doctor                    - Diagnose config, index, model, and device issues");
+  console.log("  qmd update                    - Re-index collections (runs configured update hooks first)");
   console.log("  qmd trust [list|revoke]       - Approve a checked-in .qmd config's hooks/paths/models");
   console.log("  qmd embed [-f] [-c <name>]    - Generate/refresh vector embeddings");
   console.log("    --max-docs-per-batch <n>    - Cap docs loaded into memory per embedding batch");
   console.log("    --max-batch-mb <n>          - Cap UTF-8 MB loaded into memory per embedding batch");
+  console.log("    --chunk-strategy <mode>     - Chunking mode: regex (default) | auto | semantic");
   console.log("    --timeout <minutes>         - Embed session cap in minutes (0 = no limit; default 30)");
   console.log("  qmd pull [--refresh] [--progress] - Download embedding/generation/rerank models");
   console.log("  qmd cleanup [--dry-run]       - Drop inactive docs/orphans, compact FTS, vacuum");
@@ -3306,34 +3236,29 @@ function showHelp(): void {
   console.log("");
   console.log("Global options:");
   console.log("  --index <name>             - Use a named index (default: index)");
+  console.log("  --no-gpu                   - Force CPU mode for llama.cpp operations (same as QMD_FORCE_CPU=1)");
   console.log("  QMD_EDITOR_URI             - Editor link template for clickable TTY search output");
   console.log("");
-  console.log("Search options:");
+  console.log("Search options (vsearch):");
   console.log("  -n <num>                   - Max results (default 5, or 20 for --format files|json)");
   console.log("  --all                      - Return all matches (pair with --min-score)");
-  console.log("  --min-score <num>          - Minimum similarity score");
+  console.log("  --min-score <num>          - Minimum similarity score (default 0.3 for vsearch)");
   console.log("  --full                     - Output full document instead of snippet");
-  console.log("  -C, --candidate-limit <n>  - Optional cap after deduplication (default: all candidates)");
-  console.log("  --no-rerank                - Local-only reciprocal-rank ordering; no decision-model calls");
-  console.log("  --no-expand                - vsearch only: use the literal query without LLM expansion");
-  console.log("  --no-gpu                   - Force CPU mode for llama.cpp operations (same as QMD_FORCE_CPU=1)");
-  console.log("  --line-numbers             - Include line numbers (search; get/multi-get are on by default)");
+  console.log("  --intent <text>            - Domain intent for vsearch snippet selection");
+  console.log("  --no-expand                - Use the literal query without LLM expansion");
+  console.log("  --line-numbers             - Include line numbers (vsearch; get/multi-get are on by default)");
   console.log("  --no-line-numbers          - Disable line numbers for get/multi-get");
-  console.log("  --full-path                - Show on-disk paths instead of qmd:// + docid (get/multi-get/search/query)");
+  console.log("  --full-path                - Show on-disk paths instead of qmd:// + docid (get/multi-get/vsearch)");
   console.log("                                Paths are ./-prefixed when under $PWD, absolute otherwise");
   console.log("                                Results whose file is gone keep qmd:// + docid and warn on stderr");
   console.log("  --format <kind>            - Output format: cli (default) | json | csv | md | xml | files");
   console.log("  -c, --collection <name>    - Filter by one or more collections");
   console.log("");
-  console.log("Embed/query options:");
-  console.log("  --chunk-strategy <regex|auto|semantic> - Chunking mode (default: regex)");
-  console.log("                                           Query reuses stored chunks");
-  console.log("  --timeout <minutes>          - Embed session cap in minutes (0 = no limit; default 30)");
-  console.log("");
-  console.log("Multi-get options:");
+  console.log("Get / multi-get options:");
+  console.log("  --from <line>              - Start from line number (get)");
   console.log("  -l <num>                   - Maximum lines per file");
-  console.log("  --max-bytes <num>          - Skip files larger than N bytes (default 65536)");
-  console.log("  --format <kind>            - Same formats as search");
+  console.log("  --max-bytes <num>          - Skip files larger than N bytes (multi-get; default 65536)");
+  console.log("  --format <kind>            - Output format for multi-get (same formats as vsearch)");
   console.log("");
   console.log(`Index: ${getDbPath()}`);
 }
@@ -3370,6 +3295,7 @@ function shortHashSeq(hashSeq: string): string {
 type DoctorVectorSampleResult = {
   ok: boolean;
   details: string;
+  backendUnavailable?: boolean;
 };
 
 function decodeStoredEmbedding(bytes: Uint8Array): Float32Array {
@@ -3475,7 +3401,7 @@ function collectEnvironmentOverrides(activeModels: { embed: string; generate: st
   add("QMD_METAL_KEEP_RESIDENCY", "opts back into libggml-metal residency sets on darwin; restores ~0ms perf wins for long-lived processes but re-exposes the static-destructor backtrace dump at process exit (ggml-org/llama.cpp#22593)");
   add("GGML_METAL_NO_RESIDENCY", "set automatically by the launcher on darwin to disable Metal residency sets (avoids ggml-org/llama.cpp#22593); override via QMD_METAL_KEEP_RESIDENCY=1");
   add("NO_COLOR", "disables colored terminal output");
-  add("CI", "disables real LLM operations inside QMD's LlamaCpp wrapper");
+  add("CI", "disables real LLM operations inside QMD's LlamaCpp wrapper when set to true or 1");
   add("HF_ENDPOINT", "changes Hugging Face download endpoint used when pulling models");
   add("QMD_WRAPPER_CAPTURE", "test/debug hook for the qmd shell wrapper; should not be set in normal use");
   add("WSL_DISTRO_NAME", "enables WSL path handling heuristics");
@@ -3620,29 +3546,53 @@ async function checkEmbeddingVectorSamples(db: Database, model: string, fingerpr
 
   const threshold = 0.0001;
   const mismatches: string[] = [];
+  let backendUnavailableMessage: string | null = null;
+  let embedFailureCount = 0;
+  let firstEmbedFailureMessage: string | null = null;
 
   await withLLMSession(async (session) => {
     for (const sample of samples) {
       const hashSeq = `${sample.hash}_${sample.seq}`;
-      const storedText = sample.chunk_len > 0
-        ? sample.body.slice(sample.pos, sample.pos + sample.chunk_len)
-        : (await chunkDocumentByTokens(
-          sample.body,
-          undefined, undefined, undefined,
-          sample.path,
-          getEmbeddingChunkStrategy(db),
-          session.signal,
-          getStore().llm ?? getDefaultLlamaCpp(),
-        ))[sample.seq]?.text;
+      let storedText: string | undefined;
+      if (sample.chunk_len > 0) {
+        storedText = sample.body.slice(sample.pos, sample.pos + sample.chunk_len);
+      } else {
+        try {
+          storedText = (await chunkDocumentByTokens(
+            sample.body,
+            undefined, undefined, undefined,
+            sample.path,
+            getEmbeddingChunkStrategy(db),
+            session.signal,
+            getStore().llm ?? getDefaultLlamaCpp(),
+          ))[sample.seq]?.text;
+        } catch (err) {
+          backendUnavailableMessage = err instanceof Error ? err.message : String(err);
+          break;
+        }
+      }
       if (!storedText) {
         mismatches.push(`${shortHashSeq(hashSeq)}: chunk no longer exists`);
         continue;
       }
 
       const title = extractTitle(sample.body, sample.path);
-      const result = await session.embed(formatDocForEmbedding(storedText, title, model), { model });
-      if (!result) {
-        mismatches.push(`${shortHashSeq(hashSeq)}: embedding failed`);
+      let result: Awaited<ReturnType<typeof session.embedStrict>>;
+      try {
+        result = await session.embedStrict(formatDocForEmbedding(storedText, title, model), { model });
+      } catch (err) {
+        const errMessage = err instanceof Error ? err.message : String(err);
+        const isBackendOrSessionFailure =
+          err instanceof SessionReleasedError
+          || (err instanceof Error && err.name === "AbortError")
+          || (isEmbedError(err) && err.code !== "input_rejected" && err.code !== "input_too_long");
+        if (isBackendOrSessionFailure) {
+          backendUnavailableMessage = errMessage;
+          break;
+        }
+        embedFailureCount += 1;
+        firstEmbedFailureMessage ??= errMessage;
+        mismatches.push(`${shortHashSeq(hashSeq)}: embedding failed (${errMessage})`);
         continue;
       }
 
@@ -3658,6 +3608,25 @@ async function checkEmbeddingVectorSamples(db: Database, model: string, fingerpr
       }
     }
   }, { maxDuration: 10 * 60 * 1000, name: "doctorEmbeddingVectorSample" });
+
+  if (backendUnavailableMessage !== null) {
+    const priorSuffix = mismatches.length > 0
+      ? `; ${mismatches.length} earlier mismatch${mismatches.length === 1 ? "" : "es"} before backend failure`
+      : "";
+    return {
+      ok: false,
+      details: `embedding backend unavailable (${backendUnavailableMessage}${priorSuffix})`,
+      backendUnavailable: true,
+    };
+  }
+
+  if (embedFailureCount === samples.length && firstEmbedFailureMessage !== null) {
+    return {
+      ok: false,
+      details: `embedding backend failed on all ${samples.length} sampled chunks (${firstEmbedFailureMessage})`,
+      backendUnavailable: true,
+    };
+  }
 
   if (mismatches.length > 0) {
     return {
@@ -3925,12 +3894,25 @@ async function showDoctor(): Promise<void> {
     const vectorSample = await checkEmbeddingVectorSamples(db, embedModel, fingerprint);
     doctorCheck("embedding vector sample", vectorSample.ok, vectorSample.details);
     if (!vectorSample.ok) {
-      nextSteps.push("Run `qmd embed --force` to rebuild existing vectors that no longer reproduce under the current embedding pipeline.");
+      if (vectorSample.backendUnavailable) {
+        nextSteps.push("Check your embedding backend/model configuration (or disable CI/QMD_DISABLE_LLM) and rerun `qmd doctor`.");
+      } else {
+        nextSteps.push("Run `qmd embed --force` to rebuild existing vectors that no longer reproduce under the current embedding pipeline.");
+      }
     }
   } catch (error) {
     const message = error instanceof Error ? sanitizeDiagnosticMessage(error.message) : sanitizeDiagnosticMessage(String(error));
-    doctorCheck("embedding vector sample", false, `${message}; rebuild with \`qmd embed --force\``);
-    nextSteps.push("Run `qmd embed --force` to rebuild existing vectors, then rerun `qmd doctor`.");
+    const isBackendFailure =
+      error instanceof SessionReleasedError
+      || (error instanceof Error && error.name === "AbortError")
+      || (isEmbedError(error) && error.code !== "input_rejected" && error.code !== "input_too_long");
+    if (isBackendFailure) {
+      doctorCheck("embedding vector sample", false, `embedding backend unavailable (${message})`);
+      nextSteps.push("Check your embedding backend/model configuration (or disable CI/QMD_DISABLE_LLM) and rerun `qmd doctor`.");
+    } else {
+      doctorCheck("embedding vector sample", false, `${message}; rebuild with \`qmd embed --force\``);
+      nextSteps.push("Run `qmd embed --force` to rebuild existing vectors, then rerun `qmd doctor`.");
+    }
   }
 
   const steps = normalizedDoctorNextSteps(nextSteps);
@@ -4385,7 +4367,7 @@ if (isMain) {
         cli.opts.minScore = 0.3;
       }
       await resolveLocalConfigTrust();
-      await vectorSearch(cli.query, cli.opts);
+      cliExitCode = await vectorSearch(cli.query, cli.opts);
       break;
 
     case "bench": {

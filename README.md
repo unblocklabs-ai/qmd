@@ -850,7 +850,7 @@ reach outside the project, and QMD will not use them unattended:
   defaults (any `hf:` repo or local GGUF path)
 
 In-project collection paths (for example `./docs`) still index. On a terminal
-`qmd update` (and `qmd embed` / `qmd pull` / `qmd query`) lists the gated
+`qmd update` (and `qmd embed` / `qmd pull` / `qmd vsearch`) lists the gated
 fields and asks. Approving records the approval in `~/.config/qmd/trusted.json`.
 With no terminal to ask — agents, CI, MCP — those fields are **skipped** and
 in-project indexing continues.
@@ -998,15 +998,13 @@ qmd vsearch --no-expand --md --full "error handling"
 # JSON output for scripting
 qmd vsearch --no-expand --json "quarterly reports"
 
-# Inspect decision-model score, confidence, evaluation time and retrieval methods
-qmd vsearch --no-expand --json "quarterly reports"
-
 # Use separate index for different knowledge base
-qmd --index work search "quarterly reports"
+qmd --index work vsearch --no-expand "quarterly reports"
 ```
 
-The `--explain` flag attaches the scoring method, retrieval methods, evaluation
-time, policy version, confidence and level probabilities to each result:
+In the SDK, `store.search({ ..., explain: true })` attaches the scoring method,
+retrieval methods, evaluation time, policy version, confidence, and level
+probabilities to each result:
 
 ```json
 {

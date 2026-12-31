@@ -629,6 +629,48 @@ describe("#5 embedQuery & onDegraded, and #8 decisionQuery cause/retries", () =>
       expect(degradedEvents).toHaveLength(1);
       expect(degradedEvents[0]?.lane).toBe("vec");
       expect(degradedEvents[0]?.error.code).toBe("backend_unavailable");
+
+      // 5. Phase 5 F1 / Astra P1: Without onDegraded, hybrid search still preserves BM25 fallback,
+      //    and vector-only search entry points degrade to [] instead of throwing.
+      const fallbackHybrid = await store.search({
+        query: "Vector indexing",
+        skipRerank: true,
+      });
+      expect(fallbackHybrid.length).toBeGreaterThan(0);
+      expect(await store.searchVector("Vector indexing")).toEqual([]);
+      expect(await store.vsearch("Vector indexing", { expand: false })).toEqual([]);
+      expect(await store.discoverCandidates({ query: "Vector indexing", lane: "vec", limit: 5 })).toEqual([]);
+
+      // 6. Phase 5 Round 2 (Astra P1/P2 + Fable F1/F3): Typed EmbedError("aborted") MUST propagate
+      //    (never degrade to []), AND non-embedding retrieval/DB errors MUST propagate (never swallowed).
+      Object.assign(store.internal.llm!, {
+        embedStrict: async () => {
+          throw new EmbedError("aborted", "embedding cancelled");
+        },
+      });
+      await expect(store.searchVector("Vector indexing")).rejects.toThrow("embedding cancelled");
+      await expect(
+        store.discoverCandidates({ query: "Vector indexing", lane: "vec", limit: 5 }),
+      ).rejects.toThrow("embedding cancelled");
+
+      const origSearchVec = store.internal.searchVec;
+      store.internal.searchVec = async () => {
+        throw new Error("SQLITE_IOERR: simulated disk I/O error during vector scan");
+      };
+      try {
+        await expect(
+          store.discoverCandidates({ query: "Vector indexing", lane: "vec", limit: 5 }),
+        ).rejects.toThrow("SQLITE_IOERR");
+        await expect(
+          store.search({
+            query: "Vector indexing",
+            skipRerank: true,
+            onDegraded: (info) => degradedEvents.push(info),
+          }),
+        ).rejects.toThrow("SQLITE_IOERR");
+      } finally {
+        store.internal.searchVec = origSearchVec;
+      }
     } finally {
       await store.close();
     }

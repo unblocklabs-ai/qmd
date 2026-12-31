@@ -5,9 +5,8 @@ QMD queries are structured documents with typed sub-queries. Each line specifies
 ## Grammar
 
 ```ebnf
-query          = expand_query | query_document ;
-expand_query   = text | explicit_expand ;
-explicit_expand= "expand:" text ;
+query          = plain_query | query_document ;
+plain_query    = text ;
 query_document = [ intent_line ] { typed_line } ;
 intent_line    = "intent:" text newline ;
 typed_line     = type ":" text newline ;
@@ -28,12 +27,10 @@ newline        = "\n" ;
 
 ## Default Behavior
 
-A QMD query is either a single natural-language query or a multi-line query document. A single-line query retrieves vector and BM25 candidates directly, then ranks deduplicated excerpts with the decision model. It does not call a local expansion model. The grammar's `expand_query` name and `expand:` spelling remain legacy aliases.
+A plain natural-language query retrieves vector and BM25 candidates directly, then ranks deduplicated excerpts with the decision model. It does not call a local expansion model.
 
 ```
-# These are equivalent and cannot be combined with typed lines:
 how does authentication work
-expand: how does authentication work
 ```
 
 ## Lex Query Syntax
@@ -82,7 +79,7 @@ hyde: The rate limiter uses a sliding window algorithm with a 60-second window. 
 
 ## Multi-Line Queries
 
-Combine multiple query types for best results. First query gets 2x weight in fusion.
+Combine multiple query types in benchmark fixture query documents for best recall:
 
 ```
 lex: rate limiter algorithm
@@ -90,25 +87,13 @@ vec: how does rate limiting work in the API
 hyde: The API implements rate limiting using a token bucket algorithm...
 ```
 
-## Expand Queries
-
-An expand query stands alone; it's not mixed with typed lines. You can either rely on the default untyped form or add the explicit `expand:` prefix:
-
-```
-expand: error handling best practices
-# equivalent
-error handling best practices
-```
-
-Both forms run literal vector + BM25 recall and decision-model scoring. Neither invokes local query expansion.
-
 ## Intent
 
-An optional `intent:` line provides background context to disambiguate queries. It steers decision-model scoring and snippet/chunk selection but does not search on its own.
+An optional `intent:` line provides background context to disambiguate queries. In SDK `store.search()` and `qmd bench`, intent steers decision-model scoring and snippet/chunk selection without searching on its own; in CLI `qmd vsearch --intent`, it steers snippet selection.
 
 - At most one `intent:` line per query document
 - `intent:` cannot appear alone — at least one `lex:`, `vec:`, or `hyde:` line is required
-- Intent is also available via the `--intent` CLI flag or MCP `intent` parameter
+- Intent is also available via the SDK `intent` option (`store.search({ ..., intent })`) or CLI `qmd vsearch --intent` flag
 
 ```
 intent: web page load times and Core Web Vitals
@@ -120,8 +105,8 @@ Without intent, "performance" is ambiguous (web-perf? team health? fitness?). Wi
 
 ## Constraints
 
-- Top-level query must be either a standalone expand query or a multi-line document
-- Query documents allow only `lex`, `vec`, `hyde`, and `intent` typed lines (no `expand:` inside)
+- A benchmark fixture query is either a plain query string or a multi-line query document
+- Query documents allow only `lex`, `vec`, `hyde`, and `intent` typed lines
 - `lex` syntax (`-term`, `"phrase"`) only works in lex queries
 - At most one `intent:` line per query document; cannot appear alone
 - Empty lines are ignored
@@ -129,68 +114,46 @@ Without intent, "performance" is ambiguous (web-perf? team health? fitness?). Wi
 
 ## Scoping
 
-Restrict queries to specific collections with `-c` (CLI) or `collections` (MCP/SDK):
+Restrict queries to specific collections by name (see `qmd collection list`):
+
+```ts
+// SDK — single collection or OR-combined collections array
+await store.search({ query: "how does auth work", collection: "docs" });
+await store.search({
+  queries: [
+    { type: "lex", query: "auth" },
+    { type: "vec", query: "authentication flow" },
+  ],
+  collections: ["docs", "notes"],
+});
+```
 
 ```bash
-# CLI — by collection name (see `qmd collection list`)
-qmd query -c docs "how does auth work"
-qmd query -c docs -c notes $'lex: auth\nvec: authentication flow'
+# CLI vector-only search (repeatable -c is OR-combined)
+qmd vsearch -c docs -c notes "how does auth work"
+
+# Benchmark scoping (single -c collection filter)
+qmd bench fixture.json -c docs
 ```
 
-For MCP / HTTP, pass a plural `collections` array (OR match):
+- **CLI `qmd vsearch`:** Repeatable `-c` values are OR-combined. Without `-c`, only default-included collections are searched; collections marked excluded (`qmd collection exclude <name>`) are skipped unless explicitly named.
+- **SDK `store.search()`:** `collections` values are OR-combined. Without `collection`/`collections`, all registered collections in the store are searched (`include_by_default` filtering is applied by the CLI, not unscoped SDK calls). Passing an explicit empty `collections: []` returns no results instead of widening to all collections.
+- **CLI `qmd bench`:** Accepts a single `-c <name>` collection filter (if `-c` is repeated, only the first collection is used).
 
-```json
-{ "searches": [ { "type": "lex", "query": "auth" } ], "collections": ["docs", "notes"] }
-```
+## Where Structured Queries Are Used
 
-`-c`/`collections` matches by collection name and works from any directory.
-Multiple values are OR-combined. Without scoping, all default-included collections
-are searched; collections marked excluded (`qmd collection exclude <name>`) are
-skipped unless explicitly named. In MCP the parameter is the plural `collections`
-array — a singular `collection` is silently ignored.
+1. **SDK (`store.search()`):** Accepts typed `queries` objects (`{ type: "lex" | "vec" | "hyde", query: string }`) plus an optional `intent` option. Passing a plain `query` string runs literal hybrid retrieval without parsing `lex:`/`vec:`/`hyde:` prefixes.
+   ```ts
+   await store.search({
+     queries: [
+       { type: "lex", query: "CAP theorem" },
+       { type: "vec", query: "consistency vs availability" },
+     ],
+     collections: ["docs"],
+     intent: "distributed systems tradeoffs",
+     limit: 10,
+   });
+   ```
+2. **Benchmark fixtures (`qmd bench <fixture.json>`):** Parses multi-line `query` strings containing `intent:`, `lex:`, `vec:`, and `hyde:` lines.
 
-## MCP/HTTP API
-
-The `query` tool (and the REST `/query` endpoint) accept a structured query with a
-`searches` array. There is no `q` string parameter — `searches` is required:
-
-```json
-{
-  "searches": [
-    { "type": "lex", "query": "CAP theorem" },
-    { "type": "vec", "query": "consistency vs availability" }
-  ],
-  "collections": ["docs"],
-  "limit": 10
-}
-```
-
-With intent:
-
-```json
-{
-  "searches": [
-    { "type": "lex", "query": "performance" }
-  ],
-  "intent": "web page load times and Core Web Vitals"
-}
-```
-
-## CLI
-
-```bash
-# Single line (implicit expand)
-qmd query "how does auth work"
-
-# Multi-line with types
-qmd query $'lex: auth token\nvec: how does authentication work'
-
-# Structured
-qmd query $'lex: keywords\nvec: question\nhyde: hypothetical answer...'
-
-# With intent (inline)
-qmd query $'intent: web performance and latency\nlex: performance\nvec: how to improve performance'
-
-# With intent (flag)
-qmd query --intent "web performance and latency" "performance"
-```
+> **Note:** The standalone CLI `qmd query` / `qmd search` commands, the MCP `query` tool, and HTTP `/query` / `/search` routes have been removed. The MCP server exposes read-only `get`, `multi_get`, and `status` tools; `qmd vsearch` provides local vector-only search.

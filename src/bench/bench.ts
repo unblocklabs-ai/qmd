@@ -10,8 +10,8 @@
  * Backends tested:
  *   - bm25: BM25 keyword search (searchLex)
  *   - vector: Vector similarity search (searchVector)
- *   - hybrid: BM25 + vector best reciprocal retrieval rank without reranking
- *   - full: Full hybrid pipeline with LLM reranking
+ *   - hybrid: BM25 + vector best reciprocal retrieval rank without decision-model scoring (rerank: false)
+ *   - full: Full hybrid pipeline with decision-model scoring (rerank: true)
  */
 
 import { readFileSync } from "node:fs";

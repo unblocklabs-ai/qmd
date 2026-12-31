@@ -63,6 +63,7 @@ import {
   EMBED_CONTEXT_SIZE,
   DEFAULT_RERANK_MODEL_URI,
   DEFAULT_GENERATE_MODEL_URI,
+  SessionReleasedError,
   type RerankDocument,
   type ILLMSession,
 } from "./llm.js";
@@ -326,6 +327,14 @@ export function getEmbeddingFingerprint(
  */
 function getLlm(store: Store): LlamaCpp {
   return store.llm ?? getDefaultLlamaCpp();
+}
+
+/**
+ * Resolve the active embedding model URI for a store without leaking
+ * `getDefaultLlamaCpp()` singleton lookups into downstream query modules.
+ */
+export function getStoreEmbedModel(store: Store): string {
+  return getLlm(store).embedModelName;
 }
 
 // =============================================================================
@@ -5169,26 +5178,32 @@ export async function searchVec(
   const embeddingStart = performance.now();
   let embedding: number[] | null = precomputedEmbedding ?? null;
   if (!embedding) {
+    let embedFailure: EmbedError | null = null;
     try {
       embedding = await getEmbedding(query, model, true, session, llm);
-      if (!embedding && onEmbedError) {
-        const llmInstance = llm ?? getDefaultLlamaCpp();
-        onEmbedError(
-          llmInstance.lastEmbedError
-          ?? new EmbedError("backend_unavailable", "Query embedding returned no vector"),
-        );
+      if (!embedding) {
+        embedFailure = llm?.lastEmbedError
+          ?? new EmbedError("backend_unavailable", "Query embedding returned no vector");
       }
     } catch (error) {
-      if (!onEmbedError) throw error;
-      const embedError = isEmbedError(error)
+      if (error instanceof Error && error.name === "AbortError") throw error;
+      if (error instanceof SessionReleasedError) throw error;
+      if (isEmbedError(error) && (error.code === "model_mismatch" || error.code === "aborted")) throw error;
+      embedFailure = isEmbedError(error)
         ? error
         : new EmbedError(
-            error instanceof Error && error.name === "AbortError" ? "aborted" : "backend_unavailable",
+            "backend_unavailable",
             error instanceof Error ? error.message : String(error),
             { cause: error },
           );
-      onEmbedError(embedError);
       embedding = null;
+    }
+    if (embedFailure) {
+      if (onEmbedError) {
+        onEmbedError(embedFailure);
+      } else {
+        console.error(`Embedding error: ${embedFailure.message}`);
+      }
     }
   }
   trace?.({ stage: "embedding", durationMs: performance.now() - embeddingStart });
@@ -5760,6 +5775,11 @@ export type QueryEmbeddingResult =
   | { kind: "index_empty" }
   | { kind: "failed"; error: EmbedError };
 
+function shouldUseStrictEmbed(llm: LlamaCpp): boolean {
+  return typeof llm.embedStrict === "function"
+    && (Object.prototype.hasOwnProperty.call(llm, "embedStrict") || llm.embed === LlamaCpp.prototype.embed);
+}
+
 /**
  * Embed a query string with a discriminated outcome distinguishing a cold/empty vector
  * index from an actual model load/inference failure (#5 / U5).
@@ -5803,10 +5823,8 @@ export async function embedQueryForStore(
   const model = options?.model ?? llm.embedModelName;
   const formattedText = formatQueryForEmbedding(text, model);
   try {
-    const useStrict = typeof llm.embedStrict === "function"
-      && (Object.prototype.hasOwnProperty.call(llm, "embedStrict") || llm.embed === LlamaCpp.prototype.embed);
     let result: { embedding: number[]; model: string } | null;
-    if (useStrict) {
+    if (shouldUseStrictEmbed(llm)) {
       result = await llm.embedStrict(formattedText, { model, isQuery: true });
     } else {
       result = await llm.embed(formattedText, { model, isQuery: true });
@@ -5840,9 +5858,16 @@ export async function embedQueryForStore(
 async function getEmbedding(text: string, model: string, isQuery: boolean, session?: ILLMSession, llmOverride?: LlamaCpp): Promise<number[] | null> {
   // Format text using the appropriate prompt template
   const formattedText = isQuery ? formatQueryForEmbedding(text, model) : formatDocForEmbedding(text, undefined, model);
-  const result = session
-    ? await session.embed(formattedText, { model, isQuery })
-    : await (llmOverride ?? getDefaultLlamaCpp()).embed(formattedText, { model, isQuery });
+  if (session) {
+    const result = typeof session.embedStrict === "function"
+      ? await session.embedStrict(formattedText, { model, isQuery })
+      : await session.embed(formattedText, { model, isQuery });
+    return result?.embedding || null;
+  }
+  const llm = llmOverride ?? getDefaultLlamaCpp();
+  const result = shouldUseStrictEmbed(llm)
+    ? await llm.embedStrict(formattedText, { model, isQuery })
+    : await llm.embed(formattedText, { model, isQuery });
   return result?.embedding || null;
 }
 
@@ -7110,6 +7135,8 @@ export interface VectorSearchOptions {
   expand?: boolean;         // default true; false runs only the original query
   hooks?: Pick<SearchHooks, 'onExpand'>;
   trace?: VectorSearchTrace;
+  /** Invoked when a vector query fails to embed (e.g., backend unavailable). */
+  onDegraded?: (info: { lane: "vec"; error: EmbedError }) => void;
 }
 
 export interface VectorSearchResult {
@@ -7170,8 +7197,11 @@ export async function vectorSearchQuery(
     : undefined;
   const effectiveAllowedPaths = sharedScope?.scope ?? allowedPaths;
   try {
+    const onEmbedError = options?.onDegraded
+      ? (error: EmbedError) => options.onDegraded!({ lane: "vec", error })
+      : undefined;
     for (const q of queryTexts) {
-      const vecResults = await store.searchVec(q, embedModel, limit, collection, undefined, undefined, options?.trace, effectiveAllowedPaths);
+      const vecResults = await store.searchVec(q, embedModel, limit, collection, undefined, undefined, options?.trace, effectiveAllowedPaths, onEmbedError);
       for (const r of vecResults) {
         const existing = allResults.get(r.filepath);
         if (!existing || r.score > existing.score) {

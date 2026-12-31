@@ -144,7 +144,7 @@ async function buildInstructions(store: QMDStore): Promise<string> {
   if (status.collections.length > 0) {
     lines.push("");
     const names = status.collections.map(c => c.name).join(", ");
-    lines.push(`Collections (scope with \`collections\` parameter): ${names}`);
+    lines.push(`Collections: ${names}`);
     lines.push("Call the `status` tool for collection descriptions, paths, and per-collection doc counts.");
   }
 
@@ -362,7 +362,7 @@ export async function createMcpServer(store: QMDStore, inflight?: InflightGate):
         if (result.skipped) {
           content.push({
             type: "text",
-            text: `[SKIPPED: ${result.doc.displayPath} - ${result.skipReason}. Use 'qmd_get' with file="${result.doc.displayPath}" to retrieve.]`,
+            text: `[SKIPPED: ${result.doc.displayPath} - ${result.skipReason}. Use 'get' with file="${result.doc.displayPath}" to retrieve.]`,
           });
           continue;
         }
@@ -792,8 +792,8 @@ export async function startMcpHttpServer(
     const pathname = (nodeReq.url || "/").split("?")[0];
 
     try {
-      // DNS-rebinding screen, ahead of routing so REST /query /search are
-      // covered too — they bypass the MCP transport entirely (#881).
+      // DNS-rebinding screen, ahead of routing so non-MCP HTTP endpoints
+      // (such as /health) are covered too (#881).
       const origin = nodeReq.headers.origin;
       const hostHeader = nodeReq.headers.host;
       const verdict = checkRequestOrigin(

@@ -298,6 +298,7 @@ export type LLMSessionOptions = {
  * Session interface for scoped LLM access with lifecycle guarantees
  */
 export interface ILLMSession {
+  /** @deprecated Use `embedStrict()` so embedding failures throw typed `EmbedError` instead of returning `null`. */
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
   embedStrict(text: string, options?: EmbedOptions): Promise<EmbeddingResult>;
   embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]>;
@@ -959,7 +960,8 @@ export async function pullModels(
  */
 export interface LLM {
   /**
-   * Get embeddings for text (returns null on runtime failure for backward compatibility)
+   * Get embeddings for text (returns null on runtime failure for backward compatibility).
+   * @deprecated Use `embedStrict()` (or `store.embedQuery()`) so embedding failures are not flattened to `null`.
    */
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
 
@@ -1905,7 +1907,7 @@ export class LlamaCpp implements LLM {
             const detail = error instanceof Error ? error.message : String(error);
             console.warn(
               `Reranker unavailable — skipping reranking (${detail}). ` +
-              "Use --no-rerank to silence this warning.",
+              "Disable reranking in the caller to silence this warning.",
             );
             return [];
           }
@@ -2067,6 +2069,7 @@ export class LlamaCpp implements LLM {
   /**
    * Backward-compatible shim returning `null` on runtime failures (recording `lastEmbedError`),
    * while always surfacing `model_mismatch` errors (#5 / #10 / Astra #3).
+   * @deprecated Use `embedStrict()` (or `store.embedQuery()`) instead so embedding errors are not flattened to `null`.
    */
   async embed(text: string, options: EmbedOptions = {}): Promise<EmbeddingResult | null> {
     this._lastEmbedError = null;
@@ -2706,6 +2709,7 @@ class LLMSession implements ILLMSession {
     }
   }
 
+  /** @deprecated Use `embedStrict()` instead. */
   async embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null> {
     return this.withOperation(() => this.manager.getLlamaCpp().embed(text, options));
   }

@@ -9,11 +9,11 @@ qmd collection add . --name <n>   # Create/index collection
 qmd collection list               # List all collections with details
 qmd collection remove <name>      # Remove a collection by name
 qmd collection rename <old> <new> # Rename a collection
+qmd collection show <name>        # Show collection details
 qmd init                          # Create a project-local .qmd index
 qmd ls [collection[/path]]        # List collections or files in a collection
 qmd context add [path] "text"     # Add context for path (defaults to current dir)
 qmd context list                  # List all contexts
-qmd context check                 # Check for collections/paths missing context
 qmd context rm <path>             # Remove context
 qmd get <file>[:from[:count]]     # Get by path or docid (#abc123); optional line range
 qmd multi-get <pattern>           # Get multiple docs by glob or comma-separated list
@@ -22,9 +22,13 @@ qmd doctor                        # Diagnose config, index, model, and device is
 qmd update                        # Re-index collections; configured update hooks run first
 qmd trust [list|revoke]           # Approve a checked-in .qmd config's hooks/paths/models
 qmd embed                         # Generate vector embeddings (uses node-llama-cpp)
+qmd pull [--refresh] [--progress] # Download embedding/generation/rerank models
+qmd cleanup [--dry-run]           # Drop inactive docs/orphans, compact FTS, vacuum
 qmd vsearch <query>               # Vector similarity search (no reranking)
 qmd bench <fixture.json>          # Run search-quality benchmarks
-qmd mcp                           # Start MCP server (stdio transport)
+qmd skills list                   # List bundled runtime skills
+qmd skill show                    # Print the QMD skill (or `qmd skill install`)
+qmd mcp                           # Start MCP server (stdio transport; get/multi_get/status)
 qmd mcp --http [--port N]         # Start MCP server (HTTP, default port 8181)
 qmd mcp --http --daemon           # Start as background daemon
 qmd mcp stop                      # Stop background MCP daemon
@@ -83,9 +87,6 @@ qmd context add qmd://journals/2024 "Journal entries from 2024"
 # List all contexts
 qmd context list
 
-# Check for collections or paths without context
-qmd context check
-
 # Remove context
 qmd context rm qmd://journals/2024
 qmd context rm /  # Remove global context
@@ -97,8 +98,8 @@ Each document has a unique short ID (docid) - the first 6 characters of its cont
 Docids are shown in search results as `#abc123` and can be used with `get` and `multi-get`:
 
 ```sh
-# Search returns docid in results
-qmd search "query" --json
+# Vector search returns docid in results
+qmd vsearch "query" --format json
 # Output: [{"docid": "#abc123", "score": 0.85, "file": "docs/readme.md", ...}]
 
 # Get document by docid
@@ -112,21 +113,23 @@ qmd multi-get "#abc123, #def456"
 ## Options
 
 ```sh
-# Search & retrieval
+# Search & retrieval (vsearch)
 -c, --collection <name>  # Restrict search to collection(s) (repeatable)
 -n <num>                 # Number of results
 --all                    # Return all matches
---min-score <num>        # Minimum score threshold
+--min-score <num>        # Minimum score threshold (default 0.3 for vsearch)
 --full                   # Show full document content
---intent <text>          # Describe what you're after to sharpen ranking (query)
---full-path              # Show on-disk paths instead of qmd:// URIs
+--intent <text>          # Domain intent for vsearch snippet selection
+--no-expand              # Use the literal query without LLM expansion
+--full-path              # Show on-disk paths instead of qmd:// URIs (get, multi-get, vsearch)
 
 # Get / multi-get
+--from <line>            # Start from line number (get)
 -l <num>                 # Maximum lines per file
---max-bytes <num>        # Skip files larger than this (default 64 KiB)
+--max-bytes <num>        # Skip files larger than this (multi-get; default 64 KiB)
 --no-line-numbers        # Disable line numbers (on by default for get/multi-get)
 
-# Output format (search, query, multi-get)
+# Output format (vsearch, multi-get)
 --format <kind>          # cli (default) | json | csv | md | xml | files
                          # legacy --json/--csv/--md/--xml/--files still work as aliases
 ```
@@ -162,7 +165,7 @@ bun test --preload ./src/test-preload.ts test/
 - node-llama-cpp for local embeddings; vsearch and explicit expansion/rerank primitives retain their existing behavior
 - SDK `search()` ranks vector + BM25 excerpts using `decisionModel`; set `CODEX_LB_API_KEY` or `CODEX_LB_API_KEY_FILE` for the default endpoint
 - Smart chunking: 900 tokens/chunk with 15% overlap, prefers markdown headings as boundaries
-- AST-aware chunking: use `--chunk-strategy auto` to chunk code files (.ts/.js/.py/.go/.rs) at function/class/import boundaries via tree-sitter. Default is `regex` (existing behavior). Markdown and unknown file types always use regex chunking.
+- Chunking strategies: `--chunk-strategy regex` (default, markdown-aware 900 tokens/chunk with 15% overlap), `auto` (tree-sitter AST boundaries for `.ts`/`.js`/`.py`/`.go`/`.rs`), or `semantic` (embedding-boundary chunking).
 
 ## Important: Do NOT run automatically
 
