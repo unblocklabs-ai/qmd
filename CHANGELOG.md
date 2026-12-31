@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-31
+
 ### Features
 
 - Add Phase 4 full embedding ledger (`src/embedding/ledger.ts`, schema v2 / `PRAGMA user_version = 2`): content-addressed embedding spaces (`embed_spaces`), deduplicated chunk vectors (`chunk_vectors`) with per-space integer-rowid `vec0` virtual tables (`vec_s<space_id>`), and atomic document manifests (`doc_manifests` + `manifest_chunks`) with single-serving guarantees (`serving = 1`). Includes a forward-compatibility write gate (`QmdError("schema_too_new")` when `PRAGMA user_version > 2`), automatic on-disk v1 → v2 backfill with `VACUUM INTO` backup (`<dbPath>.pre-v2.bak`) while keeping legacy `content_vectors` / `vectors_vec` tables mirrored for one minor, zero-dark-window chunk-strategy migrations (all serving manifests in a space stay searchable mid-migration), `attempts ASC, path ASC` pending ordering so poison documents sort last, ledger-backed vector scanning (with dense-allowlist fast path, adaptive scoped KNN, and 4,096 exact cosine fallback on `chunk_vectors.embedding`) and `getStoredChunkSpans`, full privacy GC across `cleanupOrphanedVectors`/`cleanupOrphanedContent`/`removeCollection`/`clearAllEmbeddings`, and `qmd doctor` drift detection (`checkLedgerDrift`).
