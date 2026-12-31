@@ -476,7 +476,7 @@ describe("native llama stdout containment", () => {
     });
 
     const stderrSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
-    const llm = new LlamaCpp();
+    const llm = new LlamaCpp({ disabled: false });
     try {
       const result = await llm.embed("hello world");
       expect(result).toEqual({
@@ -624,14 +624,7 @@ describe("warm embedding context lifecycle", () => {
   }
 
   function createFakeLlm(config: ConstructorParameters<typeof LlamaCpp>[0]): LlamaCpp {
-    const previousCi = process.env.CI;
-    delete process.env.CI;
-    try {
-      return new LlamaCpp(config);
-    } finally {
-      if (previousCi === undefined) delete process.env.CI;
-      else process.env.CI = previousCi;
-    }
+    return new LlamaCpp({ disabled: false, ...config });
   }
 
   test("grows, trims, regrows, trims after errors, and closes the retained context", async () => {
@@ -645,17 +638,22 @@ describe("warm embedding context lifecycle", () => {
       await llm.embed("query");
       expect(fake.createEmbeddingContext).toHaveBeenCalledTimes(1);
 
+      // Scaling up from a solo 12-thread CPU context retires the solo context
+      // and allocates 3 homogeneous 4-thread contexts, then trims 2 on idle.
       await llm.embedBatch(["one", "two", "three"]);
-      expect(fake.createEmbeddingContext).toHaveBeenCalledTimes(3);
-      expect(fake.contexts.filter(context => context.dispose.mock.calls.length > 0)).toHaveLength(2);
+      expect(fake.createEmbeddingContext).toHaveBeenCalledTimes(4);
+      expect(fake.contexts[0]!.dispose).toHaveBeenCalledTimes(1);
+      expect(fake.contexts.filter(context => context.dispose.mock.calls.length > 0)).toHaveLength(3);
 
+      // The retained context already has the 4-thread pool budget, so regrowing
+      // reuses it and only creates 2 more contexts.
       const failed = await llm.embedBatch(["four", "fail", "six"]);
       expect(failed).toContain(null);
-      expect(fake.createEmbeddingContext).toHaveBeenCalledTimes(5);
-      expect(fake.contexts.filter(context => context.dispose.mock.calls.length > 0)).toHaveLength(4);
+      expect(fake.createEmbeddingContext).toHaveBeenCalledTimes(6);
+      expect(fake.contexts.filter(context => context.dispose.mock.calls.length > 0)).toHaveLength(5);
 
       await llm.dispose();
-      expect(fake.contexts[0]!.dispose).toHaveBeenCalledTimes(1);
+      expect(fake.contexts.every(context => context.dispose.mock.calls.length === 1)).toBe(true);
       expect(fake.modelDispose).toHaveBeenCalledTimes(1);
       expect(fake.runtimeDispose).toHaveBeenCalledTimes(1);
     } finally {
@@ -688,24 +686,26 @@ describe("warm embedding context lifecycle", () => {
   test("does not trim contexts while another batch is active", async () => {
     const previousParallelism = process.env.QMD_EMBED_PARALLELISM;
     process.env.QMD_EMBED_PARALLELISM = "3";
-    const fake = installFakeEmbeddingRuntime();
     let releaseSlow: (() => void) | undefined;
     const slow = new Promise<void>(resolve => { releaseSlow = resolve; });
     let slowStartedResolve: (() => void) | undefined;
     const slowStarted = new Promise<void>(resolve => { slowStartedResolve = resolve; });
-    const llm = createFakeLlm({ inactivityTimeoutMs: 0, idleEmbeddingContexts: 1 });
-
-    try {
-      await llm.embed("query");
-      const retained = fake.contexts[0]!;
-      retained.getEmbeddingFor.mockImplementation(async (text: string) => {
+    const fake = installFakeEmbeddingRuntime();
+    const baseCreate = fake.createEmbeddingContext.getMockImplementation()!;
+    fake.createEmbeddingContext.mockImplementation(async (...args: unknown[]) => {
+      const ctx = await baseCreate(...args);
+      ctx.getEmbeddingFor.mockImplementation(async (text: string) => {
         if (text === "slow") {
           slowStartedResolve?.();
           await slow;
         }
         return { vector: new Float32Array([1, text.length]) };
       });
+      return ctx;
+    });
+    const llm = createFakeLlm({ inactivityTimeoutMs: 0, idleEmbeddingContexts: 1 });
 
+    try {
       const activeBatch = llm.embedBatch(["slow"]);
       await slowStarted;
       await llm.embedBatch(["fast"]);
@@ -839,7 +839,7 @@ describe("LlamaCpp model resolution (config > env > default)", () => {
 
 describe("LlamaCpp embedding truncation", () => {
   test.each([2048, 3000])("reserves control-token space in the active embedding context for %i tokens", async (length) => {
-    const llm = new LlamaCpp({}) as any;
+    const llm = new LlamaCpp({ disabled: false }) as any;
     const getEmbeddingFor = vi.fn(async (_input: string | number[]) => ({
       vector: new Float32Array([0.25, 0.5]),
     }));

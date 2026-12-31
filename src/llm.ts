@@ -10,6 +10,15 @@ import type {
   LlamaEmbeddingContext,
   Token as LlamaToken,
 } from "node-llama-cpp";
+import { EmbedError, QmdError, isEmbedError } from "./errors.js";
+import {
+  DEFAULT_EMBED_CONTEXT_SIZE,
+  DEFAULT_EXPAND_CONTEXT_SIZE,
+  DEFAULT_RERANK_CONTEXT_SIZE,
+  isLlmDisabled,
+  resolveSetting,
+} from "./settings.js";
+import { EmbeddingContextPool, runWorkStealingQueue } from "./embedding/pool.js";
 
 type StdoutChunk = string | Uint8Array;
 type WriteCallback = (err?: Error | null) => void;
@@ -197,6 +206,21 @@ export type EmbeddingResult = {
 };
 
 /**
+ * Identity and effective input token limit of the loaded embedding model (P2 / F11).
+ */
+export type EmbedModelIdentity = {
+  modelId: string;
+  maxInputTokens: number;
+};
+
+/**
+ * Per-item outcome returned by `embedBatchDetailed` (Fable #2).
+ */
+export type EmbedBatchItemResult =
+  | { ok: true; result: EmbeddingResult }
+  | { ok: false; error: EmbedError };
+
+/**
  * Generation result with optional logprobs
  */
 export type GenerateResult = {
@@ -239,6 +263,7 @@ export type EmbedOptions = {
   model?: string;
   isQuery?: boolean;
   title?: string;
+  signal?: AbortSignal;
 };
 
 /**
@@ -274,7 +299,10 @@ export type LLMSessionOptions = {
  */
 export interface ILLMSession {
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
+  embedStrict(text: string, options?: EmbedOptions): Promise<EmbeddingResult>;
   embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]>;
+  embedBatchDetailed(texts: string[], options?: EmbedOptions): Promise<EmbedBatchItemResult[]>;
+  getEmbedModelIdentity(): Promise<EmbedModelIdentity>;
   expandQuery(query: string, options?: { context?: string; includeLexical?: boolean }): Promise<Queryable[]>;
   rerank(query: string, documents: RerankDocument[], options?: RerankOptions): Promise<RerankResult>;
   /** Whether this session is still valid (not released or aborted) */
@@ -326,10 +354,12 @@ export const LFM2_INSTRUCT_MODEL = "hf:LiquidAI/LFM2.5-1.2B-Instruct-GGUF/LFM2.5
 export const DEFAULT_EMBED_MODEL_URI = DEFAULT_EMBED_MODEL;
 export const DEFAULT_RERANK_MODEL_URI = DEFAULT_RERANK_MODEL;
 export const DEFAULT_GENERATE_MODEL_URI = DEFAULT_GENERATE_MODEL;
-export const EMBED_CONTEXT_SIZE = (() => {
-  const size = parseInt(process.env.QMD_EMBED_CONTEXT_SIZE ?? "", 10);
-  return Number.isFinite(size) && size > 0 ? size : 2048;
-})();
+
+function resolveEmbedContextSize(): number {
+  return resolveSetting("embed.contextSize") ?? DEFAULT_EMBED_CONTEXT_SIZE;
+}
+
+export const EMBED_CONTEXT_SIZE = resolveEmbedContextSize();
 
 export type ModelResolutionConfig = {
   embed?: string;
@@ -338,15 +368,18 @@ export type ModelResolutionConfig = {
 };
 
 export function resolveEmbedModel(config?: ModelResolutionConfig): string {
-  return config?.embed || process.env.QMD_EMBED_MODEL || DEFAULT_EMBED_MODEL;
+  const configured = config?.embed?.trim() ? config.embed : undefined;
+  return resolveSetting("embed.model", { call: configured }) ?? DEFAULT_EMBED_MODEL;
 }
 
 export function resolveGenerateModel(config?: ModelResolutionConfig): string {
-  return config?.generate || process.env.QMD_GENERATE_MODEL || DEFAULT_GENERATE_MODEL;
+  const configured = config?.generate?.trim() ? config.generate : undefined;
+  return resolveSetting("generate.model", { call: configured }) ?? DEFAULT_GENERATE_MODEL;
 }
 
 export function resolveRerankModel(config?: ModelResolutionConfig): string {
-  return config?.rerank || process.env.QMD_RERANK_MODEL || DEFAULT_RERANK_MODEL;
+  const configured = config?.rerank?.trim() ? config.rerank : undefined;
+  return resolveSetting("rerank.model", { call: configured }) ?? DEFAULT_RERANK_MODEL;
 }
 
 export function resolveModels(config?: ModelResolutionConfig): Required<ModelResolutionConfig> {
@@ -926,9 +959,24 @@ export async function pullModels(
  */
 export interface LLM {
   /**
-   * Get embeddings for text
+   * Get embeddings for text (returns null on runtime failure for backward compatibility)
    */
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
+
+  /**
+   * Get embeddings for text, throwing typed EmbedError on failure.
+   */
+  embedStrict?(text: string, options?: EmbedOptions): Promise<EmbeddingResult>;
+
+  /**
+   * Batch embed multiple texts with per-item typed error outcomes.
+   */
+  embedBatchDetailed?(texts: string[], options?: EmbedOptions): Promise<EmbedBatchItemResult[]>;
+
+  /**
+   * Return the loaded embedding model identity and effective input token limit.
+   */
+  getEmbedModelIdentity?(): Promise<EmbedModelIdentity>;
 
   /**
    * Generate text completion
@@ -992,6 +1040,11 @@ export type LlamaCppConfig = {
    * Undefined keeps the full automatically sized pool until idle unload.
    */
   idleEmbeddingContexts?: number;
+  /**
+   * Explicitly enable or disable local LLM operations for this instance.
+   * Defaults to QMD_DISABLE_LLM / strict CI=true|1.
+   */
+  disabled?: boolean;
 };
 
 /**
@@ -999,7 +1052,6 @@ export type LlamaCppConfig = {
  */
 // Default inactivity timeout: 5 minutes (keep models warm during typical search sessions)
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
-const DEFAULT_EXPAND_CONTEXT_SIZE = 2048;
 
 export type LlamaGpuMode = "auto" | "metal" | "vulkan" | "cuda" | false;
 
@@ -1012,7 +1064,7 @@ type ParallelismOptions = {
 
 export function resolveParallelismOverride(envValue = process.env.QMD_EMBED_PARALLELISM): number | undefined {
   const normalized = envValue?.trim() ?? "";
-  if (!normalized) return undefined;
+  if (!normalized || normalized.toLowerCase() === "auto") return undefined;
 
   const parsed = Number(normalized);
   if (!Number.isInteger(parsed) || parsed < 1) {
@@ -1020,7 +1072,7 @@ export function resolveParallelismOverride(envValue = process.env.QMD_EMBED_PARA
     return undefined;
   }
 
-  return Math.min(8, parsed);
+  return parsed;
 }
 
 export function resolveSafeParallelism(options: ParallelismOptions): number {
@@ -1029,8 +1081,13 @@ export function resolveSafeParallelism(options: ParallelismOptions): number {
 
   // node-llama-cpp/llama.cpp CUDA on Windows is unstable with multiple
   // simultaneous contexts (ggml-cuda.cu:98 in #519). Vulkan and CPU do not
-  // show the same failure mode, so only serialize Windows CUDA by default.
-  if ((options.platform ?? process.platform) === "win32" && options.gpu === "cuda") {
+  // show the same failure mode, so only serialize Windows CUDA by default
+  // unless QMD_EMBED_CUDA_PARALLEL explicitly opts in.
+  if (
+    (options.platform ?? process.platform) === "win32" &&
+    options.gpu === "cuda" &&
+    !resolveSetting("embed.cudaParallel")
+  ) {
     return 1;
   }
 
@@ -1050,20 +1107,24 @@ export const EMBED_POOL_RERANK_RESERVE_MB = 1000;
 /**
  * GPU embedding-context pool size from free VRAM.
  *
- * Uses 25% of (free − reserve), then clamps to `[1, cap]`. The reserve keeps
- * the pool from consuming the memory `query` needs next for the reranker (#799).
+ * Uses `fraction` (default 25%) of (free − reserve), then clamps to `[1, cap]`.
+ * The reserve keeps the pool from consuming the memory `query` needs next for the reranker (#799).
  */
 export function computeGpuContextPoolSize(options: {
   freeMB: number;
   perContextMB: number;
   reserveMB?: number;
   cap?: number;
+  fraction?: number;
 }): number {
   const perContextMB = Math.max(1, options.perContextMB);
   const reserveMB = Math.max(0, options.reserveMB ?? 0);
   const cap = options.cap ?? 8;
+  const fraction = options.fraction !== undefined && options.fraction > 0 && options.fraction <= 1
+    ? options.fraction
+    : 0.25;
   const usableMB = Math.max(0, options.freeMB - reserveMB);
-  const maxByVram = Math.floor((usableMB * 0.25) / perContextMB);
+  const maxByVram = Math.floor((usableMB * fraction) / perContextMB);
   return Math.max(1, Math.min(cap, maxByVram));
 }
 
@@ -1170,12 +1231,42 @@ function isCpuModeRequested(): boolean {
   return resolveLlamaGpuMode() === false;
 }
 
+export type EmbedErrorPhase = "load" | "inference";
+
+const BACKEND_GONE_INFERENCE_PATTERN =
+  /disposed|destroyed|backend.*unavailable|context.*closed|model.*not loaded|device lost|out of memory/i;
+const INPUT_TOO_LONG_PATTERN = /context size|too long|exceeds.*context|token limit/i;
+
+export function classifyEmbedError(error: unknown, phase: EmbedErrorPhase = "load"): EmbedError {
+  if (isEmbedError(error)) {
+    return error;
+  }
+  if (error instanceof Error && error.name === "AbortError") {
+    return new EmbedError("aborted", error.message || "Embedding operation aborted", { cause: error });
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (phase === "inference") {
+    if (INPUT_TOO_LONG_PATTERN.test(message)) {
+      return new EmbedError("input_too_long", message, { cause: error });
+    }
+    if (BACKEND_GONE_INFERENCE_PATTERN.test(message)) {
+      return new EmbedError("backend_unavailable", message, { cause: error });
+    }
+    return new EmbedError("input_rejected", message, { cause: error });
+  }
+  return new EmbedError("backend_unavailable", message, { cause: error });
+}
+
 export class LlamaCpp implements LLM {
-  private readonly _ciMode = !!process.env.CI;
+  // Optional override retained for existing unit tests that set `_ciMode = false`.
+  // When undefined, delegates dynamically to `isLlmDisabled()` from settings.ts (#22).
+  private _ciMode: boolean | undefined;
+  private readonly disabledOption: boolean | undefined;
   private llama: Llama | null = null;
   private embedModel: LlamaModel | null = null;
   private embedModelPath: string | null = null;
-  private embedContexts: LlamaEmbeddingContext[] = [];
+  private readonly embedPool = new EmbeddingContextPool<LlamaEmbeddingContext>();
+  private _lastEmbedError: EmbedError | null = null;
   private generateModel: LlamaModel | null = null;
   private rerankModel: LlamaModel | null = null;
   private rerankContexts: Awaited<ReturnType<LlamaModel["createRankingContext"]>>[] = [];
@@ -1209,10 +1300,11 @@ export class LlamaCpp implements LLM {
 
 
   constructor(config: LlamaCppConfig = {}) {
+    this.disabledOption = config.disabled;
     this.embedModelUri = resolveEmbedModel({ embed: config.embedModel });
     this.generateModelUri = resolveGenerateModel({ generate: config.generateModel });
     this.rerankModelUri = resolveRerankModel({ rerank: config.rerankModel });
-    this.modelCacheDir = config.modelCacheDir || MODEL_CACHE_DIR;
+    this.modelCacheDir = config.modelCacheDir || resolveSetting("paths.modelCacheDir") || MODEL_CACHE_DIR;
     this.expandContextSize = resolveExpandContextSize(config.expandContextSize);
     this.inactivityTimeoutMs = config.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
     this.disposeModelsOnInactivity = config.disposeModelsOnInactivity ?? false;
@@ -1220,7 +1312,16 @@ export class LlamaCpp implements LLM {
       && (!Number.isInteger(config.idleEmbeddingContexts) || config.idleEmbeddingContexts < 1)) {
       throw new Error("idleEmbeddingContexts must be a positive integer");
     }
-    this.idleEmbeddingContexts = config.idleEmbeddingContexts;
+    this.idleEmbeddingContexts = config.idleEmbeddingContexts ?? resolveSetting("embed.idleContexts");
+  }
+
+  private isDisabled(): boolean {
+    if (this._ciMode !== undefined) return this._ciMode;
+    return isLlmDisabled({ store: this.disabledOption });
+  }
+
+  get lastEmbedError(): EmbedError | null {
+    return this._lastEmbedError;
   }
 
   get embedModelName(): string {
@@ -1236,8 +1337,19 @@ export class LlamaCpp implements LLM {
   }
 
   /**
+   * Whether this specific LlamaCpp instance can safely unload idle contexts (#21).
+   */
+  canUnload(): boolean {
+    if (this.embeddingPoolUsers > 0 || this.embedPool.hasActiveLeases()) {
+      return false;
+    }
+    const manager = sessionManagersByLlm.get(this);
+    return manager ? manager.canUnload() : true;
+  }
+
+  /**
    * Reset the inactivity timer. Called after each model operation.
-   * When timer fires, models are unloaded to free memory (if no active sessions).
+   * When timer fires, models are unloaded to free memory (if no active sessions on this instance).
    */
   private touchActivity(): void {
     // Clear existing timer
@@ -1249,11 +1361,8 @@ export class LlamaCpp implements LLM {
     // Only set timer if we have disposable contexts and timeout is enabled
     if (this.inactivityTimeoutMs > 0 && this.hasLoadedContexts()) {
       this.inactivityTimer = setTimeout(() => {
-        // Check if session manager allows unloading
-        // canUnloadLLM is defined later in this file - it checks the session manager
-        // We use dynamic import pattern to avoid circular dependency issues
-        if (typeof canUnloadLLM === 'function' && !canUnloadLLM()) {
-          // Active sessions/operations - reschedule timer
+        if (!this.canUnload()) {
+          // Active sessions/operations on this instance - reschedule timer
           this.touchActivity();
           return;
         }
@@ -1270,7 +1379,7 @@ export class LlamaCpp implements LLM {
    * Check if any contexts are currently loaded (and therefore worth unloading on inactivity).
    */
   private hasLoadedContexts(): boolean {
-    return !!(this.embedContexts.length > 0 || this.rerankContexts.length > 0);
+    return !!(this.embedPool.size > 0 || this.rerankContexts.length > 0);
   }
 
   /**
@@ -1292,10 +1401,7 @@ export class LlamaCpp implements LLM {
     }
 
     // Dispose contexts first
-    for (const ctx of this.embedContexts) {
-      await ctx.dispose();
-    }
-    this.embedContexts = [];
+    await this.embedPool.disposeAll((ctx) => ctx.dispose());
     for (const ctx of this.rerankContexts) {
       await ctx.dispose();
     }
@@ -1519,7 +1625,8 @@ export class LlamaCpp implements LLM {
       try {
         const vram = await llama.getVramState();
         const freeMB = vram.free / (1024 * 1024);
-        const computed = computeGpuContextPoolSize({ freeMB, perContextMB, reserveMB });
+        const fraction = resolveSetting("embed.gpuFraction");
+        const computed = computeGpuContextPoolSize({ freeMB, perContextMB, reserveMB, fraction });
         return resolveSafeParallelism({ gpu: llama.gpu, computed });
       } catch {
         return resolveSafeParallelism({ gpu: llama.gpu, computed: 2 });
@@ -1544,18 +1651,12 @@ export class LlamaCpp implements LLM {
     return Math.max(1, Math.floor(cores / parallelism));
   }
 
-  /**
-   * Load embedding contexts (lazy). Creates multiple for parallel embedding.
-   * Uses promise guard to prevent concurrent context creation race condition.
-   */
-  private embedContextsCreatePromise: Promise<LlamaEmbeddingContext[]> | null = null;
-
   private createEmbedContext(model: LlamaModel, threads: number): Promise<LlamaEmbeddingContext> {
     // EmbeddingGemma uses bidirectional attention without a KV cache. Splitting
     // one input across native batches makes the final pooling ignore earlier tokens.
     const architecture = model.fileInfo?.metadata.general?.architecture;
     const fullInput = typeof architecture === "string" && /^gemma-embedding\d*$/i.test(architecture);
-    const contextSize = fullInput ? this.resolveEmbedTokenLimit() : EMBED_CONTEXT_SIZE;
+    const contextSize = fullInput ? this.resolveEmbedTokenLimit() : resolveEmbedContextSize();
     return model.createEmbeddingContext({
       contextSize,
       ...(fullInput ? { batchSize: contextSize } : {}),
@@ -1563,119 +1664,126 @@ export class LlamaCpp implements LLM {
     });
   }
 
-  private async ensureEmbedContexts(): Promise<LlamaEmbeddingContext[]> {
-    // Preserve the existing non-warm lifecycle: once the pool is loaded, reuse
-    // it until the normal inactivity timer unloads it.
-    if (this.idleEmbeddingContexts === undefined && this.embedContexts.length > 0) {
-      this.touchActivity();
-      return this.embedContexts;
-    }
-
+  private async resolveEmbedPoolPlan(): Promise<{
+    model: LlamaModel;
+    target: number;
+    desiredThreads: number;
+  }> {
     const model = await this.ensureEmbedModel();
-    // Per-context cost depends on the loaded GGUF. The old hardcoded 150 MB
-    // figure was measured for nomic-embed; Qwen3-Embedding-0.6B is ~1190 MB
-    // and opening 8 of those exhausted VRAM so the reranker could not load (#799).
-    let perContextMB = BASELINE_EMBED_CONTEXT_MB;
-    if (this.embedModelPath) {
+    const configuredPerContextMB = resolveSetting("embed.vramPerContextMb");
+    const contextSize = resolveEmbedContextSize();
+    let perContextMB = configuredPerContextMB ?? BASELINE_EMBED_CONTEXT_MB;
+    if (configuredPerContextMB === undefined && this.embedModelPath) {
       try {
         perContextMB = estimateEmbedContextMB({
           modelBytes: statSync(this.embedModelPath).size,
-          contextSize: EMBED_CONTEXT_SIZE,
+          contextSize,
         });
       } catch {
         // Keep the baseline if the file cannot be stat'd.
       }
     }
-    const target = await this.computeParallelism(perContextMB, EMBED_POOL_RERANK_RESERVE_MB);
-    if (this.embedContexts.length >= target) {
-      this.touchActivity();
-      return this.embedContexts;
-    }
+    const reserveMB = resolveSetting("embed.gpuReserveMb");
+    const target = await this.computeParallelism(perContextMB, reserveMB);
+    const desiredThreads = await this.threadsPerContext(target);
+    return { model, target, desiredThreads };
+  }
 
-    if (this.embedContextsCreatePromise) {
-      const creation = this.embedContextsCreatePromise;
-      try {
-        await creation;
-      } finally {
-        if (this.embedContextsCreatePromise === creation) {
-          this.embedContextsCreatePromise = null;
-        }
-      }
-      if (this.embedContexts.length >= target) {
+  /**
+   * Load embedding contexts (lazy), scaling up cleanly to target parallelism (#1).
+   * Never short-circuits on a smaller solo context, and replaces solo all-core
+   * CPU contexts with homogeneous `floor(cores/target)`-thread contexts once idle.
+   */
+  private async ensureEmbedContexts(): Promise<LlamaEmbeddingContext[]> {
+    const { model, target, desiredThreads } = await this.resolveEmbedPoolPlan();
+    const contexts = await this.embedPool.ensurePool({
+      target,
+      desiredThreads,
+      create: (threads) => this.createEmbedContext(model, threads),
+      disposeContext: (ctx) => disposeWithTimeout("replaced embedding context", () => ctx.dispose()),
+    });
+    this.touchActivity();
+    return contexts;
+  }
+
+  /**
+   * Atomically acquire a leased homogeneous embedding pool for batch work.
+   */
+  private async withLeasedEmbedContexts<T>(
+    fn: (contexts: readonly LlamaEmbeddingContext[]) => Promise<T>,
+  ): Promise<T> {
+    if (this.ensureEmbedContexts !== LlamaCpp.prototype.ensureEmbedContexts) {
+      const contexts = await this.ensureEmbedContexts();
+      return await fn(contexts);
+    }
+    const { model, target, desiredThreads } = await this.resolveEmbedPoolPlan();
+    return await this.embedPool.withPoolLease(
+      {
+        target,
+        desiredThreads,
+        create: (threads) => this.createEmbedContext(model, threads),
+        disposeContext: (ctx) => disposeWithTimeout("replaced embedding context", () => ctx.dispose()),
+      },
+      async (contexts) => {
         this.touchActivity();
-        return this.embedContexts;
-      }
-    }
-
-    if (!this.embedContextsCreatePromise) {
-      this.embedContextsCreatePromise = (async () => {
-        const threads = await this.threadsPerContext(target);
-        while (this.embedContexts.length < target) {
-          try {
-            this.embedContexts.push(await this.createEmbedContext(model, threads));
-          } catch {
-            if (this.embedContexts.length === 0) throw new Error("Failed to create any embedding context");
-            break;
-          }
-        }
-        this.touchActivity();
-        return this.embedContexts;
-      })();
-    }
-
-    const creation = this.embedContextsCreatePromise;
-    try {
-      return await creation;
-    } finally {
-      if (this.embedContextsCreatePromise === creation) {
-        this.embedContextsCreatePromise = null;
-      }
-    }
+        return await fn(contexts);
+      },
+    );
   }
 
   /**
    * Get a single embed context (for single-embed calls). Uses first from pool.
    */
   private async ensureEmbedContext(): Promise<LlamaEmbeddingContext> {
-    if (this.embedContexts[0]) {
+    if (this.embedPool.size > 0) {
       this.touchActivity();
-      return this.embedContexts[0];
+      return this.embedPool.contexts[0]!;
     }
 
     const model = await this.ensureEmbedModel();
-    if (!this.embedContextsCreatePromise) {
-      this.embedContextsCreatePromise = (async () => {
-        if (this.embedContexts.length === 0) {
-          const threads = await this.threadsPerContext(1);
-          this.embedContexts.push(await this.createEmbedContext(model, threads));
-        }
-        this.touchActivity();
-        return this.embedContexts;
-      })();
+    const soloThreads = await this.threadsPerContext(1);
+    const context = await this.embedPool.ensureSolo(
+      (threads) => this.createEmbedContext(model, threads),
+      soloThreads,
+    );
+    this.touchActivity();
+    return context;
+  }
+
+  /**
+   * Atomically acquire a leased solo embedding context so concurrent pool scaling
+   * cannot dispose it mid-evaluation (Astra #2 / Fable #3).
+   */
+  private async withLeasedSoloEmbedContext<T>(
+    fn: (context: LlamaEmbeddingContext) => Promise<T>,
+  ): Promise<T> {
+    // Preserve compatibility with tests that stub `llm.ensureEmbedContext` directly.
+    if (this.ensureEmbedContext !== LlamaCpp.prototype.ensureEmbedContext) {
+      const context = await this.ensureEmbedContext();
+      return await this.embedPool.withContextLease(context, () => fn(context));
     }
 
-    const creation = this.embedContextsCreatePromise;
-    try {
-      const contexts = await creation;
-      return contexts[0]!;
-    } finally {
-      if (this.embedContextsCreatePromise === creation) {
-        this.embedContextsCreatePromise = null;
-      }
-    }
+    const model = await this.ensureEmbedModel();
+    const soloThreads = await this.threadsPerContext(1);
+    return await this.embedPool.withSoloContextLease(
+      (threads) => this.createEmbedContext(model, threads),
+      soloThreads,
+      async (context) => {
+        this.touchActivity();
+        return await fn(context);
+      },
+    );
   }
 
   private async trimIdleEmbeddingContexts(): Promise<void> {
-    if (this.idleEmbeddingContexts === undefined
-      || this.embeddingPoolUsers > 0
-      || this.embedContexts.length <= this.idleEmbeddingContexts) {
+    if (this.idleEmbeddingContexts === undefined || this.embeddingPoolUsers > 0) {
       return;
     }
 
-    const idleContexts = this.embedContexts.splice(this.idleEmbeddingContexts);
-    for (const context of idleContexts) {
-      await disposeWithTimeout("idle embedding context", () => context.dispose());
-    }
+    await this.embedPool.trimTo(
+      this.idleEmbeddingContexts,
+      (context) => disposeWithTimeout("idle embedding context", () => context.dispose()),
+    );
   }
 
   /** Defer trimming until a logical indexing operation finishes its last batch. */
@@ -1761,10 +1869,8 @@ export class LlamaCpp implements LLM {
   // was insufficient.  4096 comfortably fits the largest real-world chunks
   // while staying well below the 40 960-token auto size.
   // Override with QMD_RERANK_CONTEXT_SIZE env var if you need more headroom.
-  private static readonly RERANK_CONTEXT_SIZE: number = (() => {
-    const v = parseInt(process.env.QMD_RERANK_CONTEXT_SIZE ?? "", 10);
-    return Number.isFinite(v) && v > 0 ? v : 4096;
-  })();
+  private static readonly RERANK_CONTEXT_SIZE: number =
+    resolveSetting("rerank.contextSize") ?? DEFAULT_RERANK_CONTEXT_SIZE;
 
   private async ensureRerankContexts(): Promise<Awaited<ReturnType<LlamaModel["createRankingContext"]>>[]> {
     if (this.rerankContexts.length > 0) {
@@ -1822,16 +1928,23 @@ export class LlamaCpp implements LLM {
   // Tokenization
   // ==========================================================================
 
+  private createDisabledEmbedError(): EmbedError {
+    return new EmbedError(
+      "backend_unavailable",
+      "Embedding is disabled (CI=true or QMD_DISABLE_LLM=true)",
+    );
+  }
+
   /**
-   * Tokenize text using the embedding model's tokenizer
-   * Returns tokenizer tokens (opaque type from node-llama-cpp)
+   * Tokenize text using the embedding model's tokenizer.
+   * Loads ONLY the model — never allocates an inference context (#1).
    */
   async tokenize(text: string): Promise<readonly LlamaToken[]> {
-    await this.ensureEmbedContext();  // Ensure model is loaded
-    if (!this.embedModel) {
-      throw new Error("Embed model not loaded");
+    if (this.isDisabled()) {
+      throw this.createDisabledEmbedError();
     }
-    return this.embedModel.tokenize(text);
+    const model = await this.ensureEmbedModel();
+    return model.tokenize(text);
   }
 
   /**
@@ -1843,14 +1956,15 @@ export class LlamaCpp implements LLM {
   }
 
   /**
-   * Detokenize token IDs back to text
+   * Detokenize token IDs back to text.
+   * Loads ONLY the model — never allocates an inference context (#1).
    */
   async detokenize(tokens: readonly LlamaToken[]): Promise<string> {
-    await this.ensureEmbedContext();
-    if (!this.embedModel) {
-      throw new Error("Embed model not loaded");
+    if (this.isDisabled()) {
+      throw this.createDisabledEmbedError();
     }
-    return this.embedModel.detokenize(tokens);
+    const model = await this.ensureEmbedModel();
+    return model.detokenize(tokens);
   }
 
   // ==========================================================================
@@ -1858,11 +1972,37 @@ export class LlamaCpp implements LLM {
   // ==========================================================================
 
   private resolveEmbedTokenLimit(): number {
+    const configuredContextSize = resolveEmbedContextSize();
     const trainedContextSize = this.embedModel?.trainContextSize;
     if (typeof trainedContextSize === "number" && Number.isFinite(trainedContextSize) && trainedContextSize > 0) {
-      return Math.max(1, Math.min(EMBED_CONTEXT_SIZE, trainedContextSize));
+      return Math.max(1, Math.min(configuredContextSize, trainedContextSize));
     }
-    return EMBED_CONTEXT_SIZE;
+    return configuredContextSize;
+  }
+
+  /**
+   * Return the loaded embedding model identity and effective max input token limit (F11 / #10).
+   * Loads only the model (zero embedding contexts allocated).
+   */
+  async getEmbedModelIdentity(): Promise<EmbedModelIdentity> {
+    if (this.isDisabled()) {
+      throw this.createDisabledEmbedError();
+    }
+    await this.ensureEmbedModel();
+    return {
+      modelId: this.embedModelUri,
+      maxInputTokens: this.resolveEmbedTokenLimit(),
+    };
+  }
+
+  private assertEmbedModelMatches(requestedModel?: string): void {
+    if (requestedModel === undefined) return;
+    if (requestedModel.trim() !== this.embedModelUri.trim()) {
+      throw new EmbedError(
+        "model_mismatch",
+        `Requested embedding model "${requestedModel}" does not match loaded model "${this.embedModelUri}"`,
+      );
+    }
   }
 
   /** Pass truncated token IDs directly; retokenizing a cut string can exceed the limit. */
@@ -1879,108 +2019,193 @@ export class LlamaCpp implements LLM {
     return { input: text, truncated: false, limit };
   }
 
-  async embed(text: string, options: EmbedOptions = {}): Promise<EmbeddingResult | null> {
-    // Ping activity at start to keep models alive during this operation
+  /**
+   * Embed a single text and throw typed `EmbedError` on failure (#5 / #10 / Astra #3 / Fable #2).
+   */
+  async embedStrict(text: string, options: EmbedOptions = {}): Promise<EmbeddingResult> {
+    this._lastEmbedError = null;
+    this.assertEmbedModelMatches(options.model);
+    if (options.signal?.aborted) {
+      const err = new EmbedError("aborted", "Embedding operation aborted", { cause: options.signal.reason });
+      this._lastEmbedError = err;
+      throw err;
+    }
+    if (this.isDisabled()) {
+      const err = this.createDisabledEmbedError();
+      this._lastEmbedError = err;
+      throw err;
+    }
     this.touchActivity();
 
+    let phase: EmbedErrorPhase = "load";
     try {
-      const context = await this.ensureEmbedContext();
+      return await this.withLeasedSoloEmbedContext(async (context) => {
+        if (options.signal?.aborted) {
+          throw new EmbedError("aborted", "Embedding operation aborted", { cause: options.signal.reason });
+        }
+        phase = "inference";
+        // Guard: truncate text that exceeds model context window to prevent GGML crash
+        const { input, truncated, limit } = this.truncateToContextSize(text);
+        if (truncated) {
+          console.warn(`⚠ Text truncated to fit embedding context (${limit} tokens)`);
+        }
 
-      // Guard: truncate text that exceeds model context window to prevent GGML crash
-      const { input, truncated, limit } = this.truncateToContextSize(text);
-      if (truncated) {
-        console.warn(`⚠ Text truncated to fit embedding context (${limit} tokens)`);
-      }
-
-      const embedding = await context.getEmbeddingFor(input);
-
-      return {
-        embedding: Array.from(embedding.vector),
-        model: options.model ?? this.embedModelUri,
-      };
+        const embedding = await context.getEmbeddingFor(input);
+        this._lastEmbedError = null;
+        return {
+          embedding: Array.from(embedding.vector),
+          model: this.embedModelUri,
+        };
+      });
     } catch (error) {
+      const embedError = classifyEmbedError(error, phase);
+      this._lastEmbedError = embedError;
+      throw embedError;
+    }
+  }
+
+  /**
+   * Backward-compatible shim returning `null` on runtime failures (recording `lastEmbedError`),
+   * while always surfacing `model_mismatch` errors (#5 / #10 / Astra #3).
+   */
+  async embed(text: string, options: EmbedOptions = {}): Promise<EmbeddingResult | null> {
+    this._lastEmbedError = null;
+    this.assertEmbedModelMatches(options.model);
+    if (this.isDisabled()) {
+      this._lastEmbedError = this.createDisabledEmbedError();
+      return null;
+    }
+    try {
+      return await this.embedStrict(text, options);
+    } catch (error) {
+      if (isEmbedError(error) && error.code === "model_mismatch") {
+        throw error;
+      }
       console.error("Embedding error:", error);
       return null;
     }
   }
 
   /**
-   * Batch embed multiple texts efficiently
-   * Uses Promise.all for parallel embedding - node-llama-cpp handles batching internally
+   * Batch embed multiple texts with per-item typed outcomes (Fable #2).
+   *
+   * Run-level failures (disabled, model mismatch, signal aborted, model/pool load failure)
+   * throw `EmbedError("backend_unavailable" | "model_mismatch" | "aborted")`.
+   * Per-text inference failures return `{ ok: false, error: EmbedError }` without aborting
+   * sibling items or leaking a shared `lastEmbedError`.
    */
-  async embedBatch(texts: string[], options: EmbedOptions = {}): Promise<(EmbeddingResult | null)[]> {
-    if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
-    // Ping activity at start to keep models alive during this operation
+  async embedBatchDetailed(
+    texts: string[],
+    options: EmbedOptions = {},
+  ): Promise<EmbedBatchItemResult[]> {
+    this._lastEmbedError = null;
+    this.assertEmbedModelMatches(options.model);
+    if (options.signal?.aborted) {
+      const err = new EmbedError("aborted", "Embedding operation aborted", { cause: options.signal.reason });
+      this._lastEmbedError = err;
+      throw err;
+    }
+    if (this.isDisabled()) {
+      const err = this.createDisabledEmbedError();
+      this._lastEmbedError = err;
+      throw err;
+    }
     this.touchActivity();
 
     if (texts.length === 0) return [];
 
     this.embeddingPoolUsers++;
     try {
-      const contexts = await this.ensureEmbedContexts();
-      const n = contexts.length;
-
-      if (n === 1) {
-        // Single context: sequential (no point splitting)
-        const context = contexts[0]!;
-        const embeddings: ({ embedding: number[]; model: string } | null)[] = [];
-        for (const text of texts) {
+      let poolLoadFailed = false;
+      const results = await this.withLeasedEmbedContexts(async (contexts) => {
+        if (options.signal?.aborted) {
+          throw new EmbedError("aborted", "Embedding operation aborted", { cause: options.signal.reason });
+        }
+        return await runWorkStealingQueue(texts, contexts, async (ctx, text): Promise<EmbedBatchItemResult> => {
+          if (options.signal?.aborted) {
+            return {
+              ok: false,
+              error: new EmbedError("aborted", "Embedding operation aborted", { cause: options.signal.reason }),
+            };
+          }
           try {
             const { input, truncated, limit } = this.truncateToContextSize(text);
             if (truncated) {
               console.warn(`⚠ Batch text truncated to fit embedding context (${limit} tokens)`);
             }
-            const embedding = await context.getEmbeddingFor(input);
+            const embedding = await ctx.getEmbeddingFor(input);
             this.touchActivity();
-            embeddings.push({ embedding: Array.from(embedding.vector), model: options.model ?? this.embedModelUri });
+            return {
+              ok: true,
+              result: { embedding: Array.from(embedding.vector), model: this.embedModelUri },
+            };
           } catch (err) {
+            const embedError = classifyEmbedError(err, "inference");
             console.error("Embedding error for text:", err);
-            embeddings.push(null);
+            return { ok: false, error: embedError };
           }
-        }
-        return embeddings;
+        });
+      }).catch((error) => {
+        poolLoadFailed = true;
+        throw classifyEmbedError(error, "load");
+      });
+
+      if (!poolLoadFailed && options.signal?.aborted) {
+        throw new EmbedError("aborted", "Embedding operation aborted", { cause: options.signal.reason });
       }
-
-      // Multiple contexts: split texts across contexts for parallel evaluation
-      const chunkSize = Math.ceil(texts.length / n);
-      const chunks = Array.from({ length: n }, (_, i) =>
-        texts.slice(i * chunkSize, (i + 1) * chunkSize)
-      );
-
-      const chunkResults = await Promise.all(
-        chunks.map(async (chunk, i) => {
-          const ctx = contexts[i]!;
-          const results: (EmbeddingResult | null)[] = [];
-          for (const text of chunk) {
-            try {
-              const { input, truncated, limit } = this.truncateToContextSize(text);
-              if (truncated) {
-                console.warn(`⚠ Batch text truncated to fit embedding context (${limit} tokens)`);
-              }
-              const embedding = await ctx.getEmbeddingFor(input);
-              this.touchActivity();
-              results.push({ embedding: Array.from(embedding.vector), model: options.model ?? this.embedModelUri });
-            } catch (err) {
-              console.error("Embedding error for text:", err);
-              results.push(null);
-            }
-          }
-          return results;
-        })
-      );
-
-      return chunkResults.flat();
+      return results;
     } catch (error) {
-      console.error("Batch embedding error:", error);
-      return texts.map(() => null);
+      const embedError = classifyEmbedError(error, "load");
+      this._lastEmbedError = embedError;
+      throw embedError;
     } finally {
       this.embeddingPoolUsers--;
       await this.trimIdleEmbeddingContexts();
     }
   }
 
+  /**
+   * Batch embed multiple texts efficiently using a work-stealing shared queue (B1).
+   */
+  async embedBatch(texts: string[], options: EmbedOptions = {}): Promise<(EmbeddingResult | null)[]> {
+    this._lastEmbedError = null;
+    if (this.isDisabled()) {
+      const err = this.createDisabledEmbedError();
+      this._lastEmbedError = err;
+      throw err;
+    }
+    this.assertEmbedModelMatches(options.model);
+    if (options.signal?.aborted) {
+      const err = new EmbedError("aborted", "Embedding operation aborted", { cause: options.signal.reason });
+      this._lastEmbedError = err;
+      throw err;
+    }
+    if (texts.length === 0) {
+      this.touchActivity();
+      return [];
+    }
+
+    try {
+      const detailed = await this.embedBatchDetailed(texts, options);
+      const mapped = detailed.map((item) => (item.ok ? item.result : null));
+      if (detailed.every((item) => item.ok)) {
+        this._lastEmbedError = null;
+      }
+      return mapped;
+    } catch (error) {
+      if (isEmbedError(error) && (error.code === "model_mismatch" || error.code === "aborted")) {
+        throw error;
+      }
+      this._lastEmbedError = classifyEmbedError(error, "load");
+      console.error("Batch embedding error:", error);
+      return texts.map(() => null);
+    }
+  }
+
   async generate(prompt: string, options: GenerateOptions = {}): Promise<GenerateResult | null> {
-    if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
+    if (this.isDisabled()) {
+      throw new QmdError("backend_unavailable", "LLM operations are disabled (CI=true or QMD_DISABLE_LLM=true)");
+    }
     // Ping activity at start to keep models alive during this operation
     this.touchActivity();
 
@@ -2041,7 +2266,9 @@ export class LlamaCpp implements LLM {
   // ==========================================================================
 
   async expandQuery(query: string, options: { context?: string, includeLexical?: boolean } = {}): Promise<Queryable[]> {
-    if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
+    if (this.isDisabled()) {
+      throw new QmdError("backend_unavailable", "LLM operations are disabled (CI=true or QMD_DISABLE_LLM=true)");
+    }
     // Ping activity at start to keep models alive during this operation
     this.touchActivity();
 
@@ -2148,7 +2375,9 @@ export class LlamaCpp implements LLM {
     documents: RerankDocument[],
     options: RerankOptions = {}
   ): Promise<RerankResult> {
-    if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
+    if (this.isDisabled()) {
+      throw new QmdError("backend_unavailable", "LLM operations are disabled (CI=true or QMD_DISABLE_LLM=true)");
+    }
     // Ping activity at start to keep models alive during this operation
     this.touchActivity();
 
@@ -2291,10 +2520,7 @@ export class LlamaCpp implements LLM {
     // Relying only on llama.dispose() leaves Metal resource sets alive until process
     // finalization on Apple Silicon, where ggml_metal_device_free can abort after
     // otherwise-successful CLI output (#368).
-    for (const ctx of this.embedContexts) {
-      await disposeWithTimeout("embedding context", () => ctx.dispose());
-    }
-    this.embedContexts = [];
+    await this.embedPool.disposeAll((ctx) => disposeWithTimeout("embedding context", () => ctx.dispose()));
 
     for (const ctx of this.rerankContexts) {
       await disposeWithTimeout("rerank context", () => ctx.dispose());
@@ -2322,7 +2548,6 @@ export class LlamaCpp implements LLM {
 
     // Clear any in-flight load/create promises
     this.embedModelLoadPromise = null;
-    this.embedContextsCreatePromise = null;
     this.generateModelLoadPromise = null;
     this.rerankModelLoadPromise = null;
     this.rerankContextsCreatePromise = null;
@@ -2485,8 +2710,20 @@ class LLMSession implements ILLMSession {
     return this.withOperation(() => this.manager.getLlamaCpp().embed(text, options));
   }
 
+  async embedStrict(text: string, options?: EmbedOptions): Promise<EmbeddingResult> {
+    return this.withOperation(() => this.manager.getLlamaCpp().embedStrict(text, options));
+  }
+
   async embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]> {
     return this.withOperation(() => this.manager.getLlamaCpp().embedBatch(texts, options));
+  }
+
+  async embedBatchDetailed(texts: string[], options?: EmbedOptions): Promise<EmbedBatchItemResult[]> {
+    return this.withOperation(() => this.manager.getLlamaCpp().embedBatchDetailed(texts, options));
+  }
+
+  async getEmbedModelIdentity(): Promise<EmbedModelIdentity> {
+    return this.withOperation(() => this.manager.getLlamaCpp().getEmbedModelIdentity());
   }
 
   async expandQuery(
@@ -2505,18 +2742,16 @@ class LLMSession implements ILLMSession {
   }
 }
 
-// Session manager for the default LlamaCpp instance
-let defaultSessionManager: LLMSessionManager | null = null;
+// Per-instance session managers (#21): every LlamaCpp tracks its own active sessions/ops.
+const sessionManagersByLlm = new WeakMap<LlamaCpp, LLMSessionManager>();
 
-/**
- * Get the session manager for the default LlamaCpp instance.
- */
-function getSessionManager(): LLMSessionManager {
-  const llm = getDefaultLlamaCpp();
-  if (!defaultSessionManager || defaultSessionManager.getLlamaCpp() !== llm) {
-    defaultSessionManager = new LLMSessionManager(llm);
+function getSessionManagerForLlm(llm: LlamaCpp): LLMSessionManager {
+  let manager = sessionManagersByLlm.get(llm);
+  if (!manager) {
+    manager = new LLMSessionManager(llm);
+    sessionManagersByLlm.set(llm, manager);
   }
-  return defaultSessionManager;
+  return manager;
 }
 
 /**
@@ -2537,7 +2772,7 @@ export async function withLLMSession<T>(
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
-  const manager = getSessionManager();
+  const manager = getSessionManagerForLlm(getDefaultLlamaCpp());
   const session = new LLMSession(manager, options);
 
   try {
@@ -2549,14 +2784,15 @@ export async function withLLMSession<T>(
 
 /**
  * Execute a function with a scoped LLM session using a specific LlamaCpp instance.
- * Unlike withLLMSession, this does not use the global singleton.
+ * Unlike withLLMSession, this does not use the global singleton and tracks leases
+ * directly on the given instance (#21).
  */
 export async function withLLMSessionForLlm<T>(
   llm: LlamaCpp,
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
-  const manager = new LLMSessionManager(llm);
+  const manager = getSessionManagerForLlm(llm);
   const session = new LLMSession(manager, options);
 
   try {
@@ -2567,12 +2803,12 @@ export async function withLLMSessionForLlm<T>(
 }
 
 /**
- * Check if idle unload is safe (no active sessions or operations).
- * Used internally by LlamaCpp idle timer.
+ * Check if idle unload is safe (no active sessions or operations) for the given
+ * LlamaCpp instance, or the default singleton if omitted (#21).
  */
-export function canUnloadLLM(): boolean {
-  if (!defaultSessionManager) return true;
-  return defaultSessionManager.canUnload();
+export function canUnloadLLM(llm?: LlamaCpp): boolean {
+  if (llm) return llm.canUnload();
+  return defaultLlamaCpp ? defaultLlamaCpp.canUnload() : true;
 }
 
 // =============================================================================

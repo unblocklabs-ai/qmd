@@ -27,6 +27,7 @@ import {
   DEFAULT_MULTI_GET_MAX_BYTES,
   reindexCollection,
   generateEmbeddings,
+  embedQueryForStore,
   upsertProjectedDocument,
   retractProjectedDocument,
   syncProjectedCollection,
@@ -72,10 +73,15 @@ import {
   type SourceUnavailableReason,
   type EmbedProgress,
   type EmbedResult,
+  type EmbedFailure,
+  type EmbedFailureStage,
+  type EmbedStopReason,
+  type QueryEmbeddingResult,
   type ChunkStrategy,
   type ProjectedDocument,
   type ProjectedDocumentMetadata,
   type ProjectedSyncOptions,
+  type ProjectedSyncResult,
   type VectorSearchStage,
   type VectorSearchTiming,
   type VectorSearchTrace,
@@ -88,6 +94,7 @@ import {
 } from "./llm.js";
 import { discoverCandidates, type CandidateDiscoveryOptions, type DiscoveryCandidate } from "./query.js";
 export { formatDocForEmbedding, formatQueryForEmbedding } from "./llm.js";
+export { QmdError, EmbedError, isEmbedError, type EmbedErrorCode } from "./errors.js";
 export type { CandidateDiscoveryOptions, DiscoveryCandidate } from "./query.js";
 export type { DecisionModelOptions } from "./decision-query.js";
 import {
@@ -143,6 +150,10 @@ export type {
   SourceUnavailableReason,
   EmbedProgress,
   EmbedResult,
+  EmbedFailure,
+  EmbedFailureStage,
+  EmbedStopReason,
+  QueryEmbeddingResult,
   Collection,
   CollectionConfig,
   NamedCollection,
@@ -155,6 +166,7 @@ export type {
   ProjectedDocument,
   ProjectedDocumentMetadata,
   ProjectedSyncOptions,
+  ProjectedSyncResult,
 };
 
 /** Options for vsearch() — expanded vector-only semantic search. */
@@ -200,7 +212,7 @@ export type UpdateResult = {
 /**
  * Options for the unified search() method.
  */
-export interface SearchOptions extends Pick<HybridQueryOptions, "decisionModel" | "signal" | "allowedPaths" | "trace" | "timeContext"> {
+export interface SearchOptions extends Pick<HybridQueryOptions, "decisionModel" | "signal" | "allowedPaths" | "trace" | "timeContext" | "onDegraded"> {
   /** Simple query string — literal vector + BM25 recall, then decision-model ranking */
   query?: string;
   /** Explicit typed retrieval variants; plain query also performs no automatic expansion. */
@@ -307,6 +319,9 @@ export interface QMDStore {
   /** Vector similarity search (embedding model, no reranking) */
   searchVector(query: string, options?: VectorSearchOptions): Promise<SearchResult[]>;
 
+  /** Embed a query string with an explicit status distinguishing an empty index from inference errors. */
+  embedQuery(text: string, options?: { model?: string; signal?: AbortSignal }): Promise<QueryEmbeddingResult>;
+
   /** Expanded vector-only semantic search with exact winning chunk spans. */
   vsearch(query: string, options?: VSearchOptions): Promise<VectorSearchResult[]>;
 
@@ -375,7 +390,7 @@ export interface QMDStore {
   retractDocument(collection: string, path: string): Promise<{ deactivated: boolean; generation: number }>;
 
   /** Reconcile the complete desired set of paths, atomically with its generation. */
-  syncProjectedCollection(collection: string, docs: Iterable<ProjectedDocument>, opts?: ProjectedSyncOptions): Promise<{ upserted: number; unchanged: number; retracted: number; embedded: number; generation: number }>;
+  syncProjectedCollection(collection: string, docs: Iterable<ProjectedDocument>, opts?: ProjectedSyncOptions): Promise<ProjectedSyncResult>;
 
   /** Read the latest committed collection generation (zero before the first change). */
   getCollectionGeneration(collection: string): Promise<number>;
@@ -388,6 +403,8 @@ export interface QMDStore {
     collection?: string;
     maxDocsPerBatch?: number;
     maxBatchBytes?: number;
+    /** Max wall-clock duration for the embed session in ms (0 = unlimited). */
+    maxDurationMs?: number;
     /** Persisted index-wide strategy. Changing it requires an unscoped embed. */
     chunkStrategy?: ChunkStrategy;
     /**
@@ -510,7 +527,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
           skipRerank,
           chunkStrategy: opts.chunkStrategy,
           decisionModel: opts.decisionModel, signal: opts.signal, allowedPaths: opts.allowedPaths,
-          trace: opts.trace, timeContext: opts.timeContext,
+          trace: opts.trace, timeContext: opts.timeContext, onDegraded: opts.onDegraded,
         });
       }
 
@@ -525,11 +542,12 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
         skipRerank,
         chunkStrategy: opts.chunkStrategy,
         decisionModel: opts.decisionModel, signal: opts.signal, allowedPaths: opts.allowedPaths,
-        trace: opts.trace, timeContext: opts.timeContext,
+        trace: opts.trace, timeContext: opts.timeContext, onDegraded: opts.onDegraded,
       });
     },
     searchLex: async (q, opts) => internal.searchFTS(q, opts?.limit, opts?.collection, opts?.allowedPaths),
     searchVector: async (q, opts) => internal.searchVec(q, llm.embedModelName, opts?.limit, opts?.collection, undefined, undefined, opts?.trace),
+    embedQuery: (text, opts) => embedQueryForStore(internal, text, opts),
     vsearch: async (q, opts) => vectorSearchQuery(internal, q, opts),
     expandQuery: async (q) => internal.expandQuery(q),
     get: async (pathOrDocid, opts) => internal.findDocument(pathOrDocid, opts),
@@ -650,6 +668,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
         collection: embedOpts?.collection,
         maxDocsPerBatch: embedOpts?.maxDocsPerBatch,
         maxBatchBytes: embedOpts?.maxBatchBytes,
+        maxDurationMs: embedOpts?.maxDurationMs,
         chunkStrategy: embedOpts?.chunkStrategy,
         signal: embedOpts?.signal,
         onProgress: embedOpts?.onProgress,

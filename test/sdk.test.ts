@@ -1393,8 +1393,7 @@ describe("embed", () => {
     });
 
     const fakeLlm = createFakeEmbedLlm();
-    setDefaultLlamaCpp(createFakeTokenizer() as any);
-    Object.assign(store.internal.llm!, fakeLlm);
+    Object.assign(store.internal.llm!, createFakeTokenizer(), fakeLlm);
 
     try {
       await store.update();
@@ -1483,8 +1482,7 @@ describe("embed", () => {
     });
 
     const fakeLlm = createFakeEmbedLlm();
-    setDefaultLlamaCpp(createFakeTokenizer() as any);
-    Object.assign(store.internal.llm!, fakeLlm);
+    Object.assign(store.internal.llm!, createFakeTokenizer(), fakeLlm);
 
     try {
       await store.update();
@@ -1523,8 +1521,7 @@ describe("embed", () => {
     });
 
     const fakeLlm = createFakeEmbedLlm();
-    setDefaultLlamaCpp(createFakeTokenizer() as any);
-    Object.assign(store.internal.llm!, fakeLlm);
+    Object.assign(store.internal.llm!, createFakeTokenizer(), fakeLlm);
 
     const vectorCounts = () => store.internal.db.prepare(`
       SELECT d.collection, COUNT(DISTINCT v.hash) AS count

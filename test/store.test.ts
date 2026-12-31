@@ -4773,8 +4773,7 @@ describe("Embedding batching", () => {
       },
     };
 
-    setDefaultLlamaCpp(createFakeTokenizer() as any);
-    store.llm = Object.assign(new LlamaCpp(), slowLlm);
+    store.llm = Object.assign(new LlamaCpp(), createFakeTokenizer(), slowLlm);
 
     try {
       await insertTestDocument(db, "docs", { name: "one", body: "# One\n\nAlpha" });
@@ -4965,8 +4964,7 @@ describe("Embedding batching", () => {
       },
     };
 
-    setDefaultLlamaCpp(createFakeTokenizer() as any);
-    store.llm = Object.assign(new LlamaCpp(), fakeLlm);
+    store.llm = Object.assign(new LlamaCpp(), createFakeTokenizer(), fakeLlm);
 
     try {
       await insertTestDocument(db, "docs", {
@@ -4977,7 +4975,8 @@ describe("Embedding batching", () => {
       const result = await generateEmbeddings(store);
 
       expect(result.errors).toBeGreaterThan(0);
-      expect(result.failures?.[0]?.attempts).toBe(3);
+      // 1 initial attempt + 3 default retries (QMD_EMBED_CHUNK_RETRIES=3).
+      expect(result.failures?.[0]?.attempts).toBe(4);
       expect(db.prepare(`SELECT COUNT(*) as count FROM content_vectors`).get()).toEqual({ count: 0 });
       expect(db.prepare(`SELECT COUNT(*) as count FROM vectors_vec`).get()).toEqual({ count: 0 });
       expect(store.getHashesNeedingEmbedding()).toBe(1);
@@ -5003,8 +5002,7 @@ describe("Embedding batching", () => {
       },
     };
 
-    setDefaultLlamaCpp(createFakeTokenizer() as any);
-    store.llm = Object.assign(new LlamaCpp(), fakeLlm);
+    store.llm = Object.assign(new LlamaCpp(), createFakeTokenizer(), fakeLlm);
 
     try {
       await insertTestDocument(db, "docs", {
@@ -5056,7 +5054,7 @@ describe("Embedding batching", () => {
     // Store is pinned to a 3-dim embed model. Docs AND the query must use it,
     // so vectors_vec is created as float[3].
     const storeModel = "hf:store/embeddinggemma-300M.gguf";
-    const storeLlm = Object.assign(new LlamaCpp({ embedModel: storeModel }), {
+    const storeLlm = Object.assign(new LlamaCpp({ embedModel: storeModel }), createFakeTokenizer(), {
       async embed(_text: string, _options?: { model?: string }) {
         return { embedding: [0.1, 0.2, 0.3], model: storeModel };
       },

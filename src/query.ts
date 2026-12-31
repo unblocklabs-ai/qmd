@@ -1,5 +1,7 @@
 import { getDefaultLlamaCpp } from "./llm.js";
 import { randomUUID } from "node:crypto";
+import { EmbedError, QmdError, isEmbedError } from "./errors.js";
+import { resolveQueryTimeoutMs } from "./settings.js";
 import {
   chunkDocumentAsync,
   getEmbeddingChunkStrategy,
@@ -81,7 +83,7 @@ export function selectLexicalChunk(chunks: readonly { pos: number; text: string 
 }
 
 export type CandidateDiscoveryOptions = Pick<HybridQueryOptions,
-  "collection" | "allowedPaths" | "intent" | "chunkStrategy" | "signal" | "hooks" | "trace"> & {
+  "collection" | "allowedPaths" | "intent" | "chunkStrategy" | "signal" | "hooks" | "trace" | "onDegraded"> & {
   query: string;
   lane: "lex" | "vec";
   /** Exact backend depth, before invalid/duplicate excerpts are omitted. */
@@ -115,8 +117,34 @@ export async function discoverCandidates(store: Store, options: CandidateDiscove
     if (!store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'").get()) return [];
     options.hooks?.onEmbedStart?.(1);
     const start = performance.now();
-    const hits = await store.searchVec(options.query, (store.llm ?? getDefaultLlamaCpp()).embedModelName,
-      options.limit, options.collection, undefined, undefined, options.trace, options.allowedPaths);
+    const embedModel = (store.llm ?? getDefaultLlamaCpp()).embedModelName;
+    let hits: Awaited<ReturnType<Store["searchVec"]>>;
+    const notifyDegraded = options.onDegraded
+      ? (error: EmbedError) => options.onDegraded!({ lane: "vec", error })
+      : undefined;
+    try {
+      hits = notifyDegraded
+        ? await store.searchVec(
+          options.query, embedModel, options.limit, options.collection,
+          undefined, undefined, options.trace, options.allowedPaths, notifyDegraded,
+        )
+        : await store.searchVec(
+          options.query, embedModel, options.limit, options.collection,
+          undefined, undefined, options.trace, options.allowedPaths,
+        );
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      if (!notifyDegraded) throw error;
+      const embedError = isEmbedError(error)
+        ? error
+        : new EmbedError(
+            error instanceof Error && error.name === "AbortError" ? "aborted" : "backend_unavailable",
+            error instanceof Error ? error.message : String(error),
+            { cause: error },
+          );
+      notifyDegraded(embedError);
+      hits = [];
+    }
     options.signal?.throwIfAborted();
     options.hooks?.onEmbedDone?.(performance.now() - start);
     for (const [rank, hit] of hits.entries()) {
@@ -176,7 +204,11 @@ export async function decisionQuery(store: Store, query: string, options: Hybrid
   if (!query.trim() || query.length > MAX_QUERY_EXCERPT_CHARS || (options.intent?.length ?? 0) > MAX_QUERY_EXCERPT_CHARS) {
     throw new Error("query and intent must each be at most 12000 characters; query must not be blank");
   }
-  const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000);
+  const overallTimeoutMs = resolveQueryTimeoutMs();
+  const timeoutSignal = overallTimeoutMs > 0 ? AbortSignal.timeout(overallTimeoutMs) : undefined;
+  const signal = options.signal && timeoutSignal
+    ? AbortSignal.any([options.signal, timeoutSignal])
+    : (options.signal ?? timeoutSignal ?? new AbortController().signal);
   signal.throwIfAborted();
   // #15: Preserve explicit empty collection scope before credential checks or retrieval.
   if (options.collection !== undefined) {
@@ -190,6 +222,8 @@ export async function decisionQuery(store: Store, query: string, options: Hybrid
   const apiKey = decision?.apiKey;
   const client = decision?.client;
   const policy = decision?.policy;
+  const retries = decision?.retries ?? 0;
+  const retryBaseDelayMs = decision?.retryBaseDelayMs;
   const from = options.timeContext?.sessionStartedFrom;
   const to = options.timeContext?.sessionStartedTo;
   if ((from !== undefined && !Number.isFinite(Date.parse(from))) ||
@@ -241,6 +275,7 @@ export async function decisionQuery(store: Store, query: string, options: Hybrid
   const shortlist = [...candidates.values()].sort((a, b) => b.retrievalScore - a.retrievalScore)
     .slice(0, candidateLimit);
   let failed = 0;
+  let firstFailure: unknown;
   const results: HybridQueryResult[] = [];
   let next = 0;
   const started = performance.now();
@@ -254,9 +289,11 @@ export async function decisionQuery(store: Store, query: string, options: Hybrid
         try {
           judgment = await judgeQueryExcerpt({ query, intent: options.intent, timeContext,
             candidate: { excerpt: hit.bestChunk, sourcePath: hit.file,
-              ...(hit.modifiedAt ? { modifiedAt: hit.modifiedAt } : {}) } }, { client, apiKey, signal, timeoutMs });
-        } catch {
+              ...(hit.modifiedAt ? { modifiedAt: hit.modifiedAt } : {}) } },
+            { client, apiKey, signal, timeoutMs, retries, retryBaseDelayMs });
+        } catch (error) {
           failed++;
+          if (firstFailure === undefined) firstFailure = error;
           continue;
         }
       }
@@ -272,8 +309,15 @@ export async function decisionQuery(store: Store, query: string, options: Hybrid
   signal.throwIfAborted();
   if (apiKey) options.hooks?.onRerankDone?.(performance.now() - started);
   // Array-only CLI/SDK contract cannot reliably communicate an empty partial batch.
-  // Fail explicitly rather than misrepresent provider failures as no matching memories.
-  if (failed) throw new Error(`Decision model query scoring failed for ${failed} candidates; use vsearch for local search`);
+  // Fail explicitly while preserving the sanitized cause (#8).
+  if (failed) {
+    const code = firstFailure instanceof QmdError ? firstFailure.code : "decision_failed";
+    throw new QmdError(
+      code,
+      `Decision model query scoring failed for ${failed} candidates; use vsearch for local search`,
+      firstFailure !== undefined ? { cause: firstFailure } : undefined,
+    );
+  }
   return results.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file) || a.bestChunkPos - b.bestChunkPos)
     .filter(hit => hit.score >= minScore).slice(0, limit);
 }

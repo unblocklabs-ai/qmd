@@ -9,6 +9,7 @@ import {
   type DecisionClient,
   type ScoreAnswer,
 } from "@unblocklabs/decisions";
+import { QmdError } from "./errors.js";
 
 export interface DecisionModelOptions {
   /** Decision endpoint URL (defaults to https://codex.unblocklabs.ai/v1/decisions). */
@@ -20,11 +21,81 @@ export interface DecisionModelOptions {
   apiKeyFile?: string;
   /** Per-request timeout; default 10 seconds, maximum 30 seconds. */
   timeoutMs?: number;
+  /** Retry count for transient failures (default 0 — preserves fail-closed contract). */
+  retries?: number;
+  /** Base backoff delay in ms for retries (exponential backoff; default 250ms). */
+  retryBaseDelayMs?: number;
 }
 
 export const MAX_QUERY_EXCERPT_CHARS = 12_000;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_TIMEOUT_MS = 30_000;
+const DEFAULT_RETRY_BASE_DELAY_MS = 250;
+
+function redactSensitiveText(text: string, apiKey?: string): string {
+  let sanitized = text.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]");
+  if (apiKey && apiKey.length >= 4) {
+    sanitized = sanitized.split(apiKey).join("[REDACTED]");
+  }
+  return sanitized.length > 256 ? `${sanitized.slice(0, 253)}...` : sanitized;
+}
+
+/**
+ * Preserve a sanitized diagnostic cause without leaking API keys or raw provider bodies (#8).
+ */
+function sanitizeDecisionErrorCause(error: unknown, apiKey?: string): Error {
+  if (error instanceof DecisionError) {
+    const cleanMessage = redactSensitiveText(error.message, apiKey);
+    if (cleanMessage === error.message) {
+      return error;
+    }
+    return new DecisionError(cleanMessage, error.code, error.status, error.retryAfter);
+  }
+  if (error instanceof Error) {
+    const clean = new Error(redactSensitiveText(error.message, apiKey));
+    clean.name = error.name;
+    return clean;
+  }
+  return new Error(redactSensitiveText(String(error), apiKey));
+}
+
+function isRetryableDecisionError(error: unknown, signal: AbortSignal): boolean {
+  if (signal.aborted) return false;
+  if (error instanceof DecisionError) {
+    if (
+      error.code === "cancelled" ||
+      error.code === "missing_credential" ||
+      error.code === "invalid_credential" ||
+      error.code === "invalid_config"
+    ) {
+      return false;
+    }
+    if (error.code === "http_error") {
+      return error.status === undefined || error.status === 429 || error.status >= 500;
+    }
+    return true;
+  }
+  if (error instanceof Error && error.name === "AbortError") {
+    return false;
+  }
+  return true;
+}
+
+async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  if (signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export type QueryJudgment = {
   type: "score";
@@ -37,6 +108,8 @@ export async function resolveQueryDecisionContext(options: DecisionModelOptions 
   client: DecisionClient;
   apiKey: string;
   policy: string;
+  retries: number;
+  retryBaseDelayMs: number;
 }> {
   const endpoint = validateDecisionEndpoint(options.endpoint ?? DEFAULT_DECISIONS_ENDPOINT);
   const isDefaultEndpoint = endpoint === DEFAULT_DECISIONS_ENDPOINT;
@@ -47,6 +120,14 @@ export async function resolveQueryDecisionContext(options: DecisionModelOptions 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) {
     throw new Error("Decision model timeoutMs must be from 1 to 30000");
+  }
+  const retries = options.retries ?? 0;
+  if (!Number.isInteger(retries) || retries < 0) {
+    throw new Error("Decision model retries must be a non-negative integer");
+  }
+  const retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  if (!Number.isInteger(retryBaseDelayMs) || retryBaseDelayMs < 0) {
+    throw new Error("Decision model retryBaseDelayMs must be a non-negative integer");
   }
   const { model = DEFAULT_DECISIONS_MODEL } = options;
   const ambientKeyFile = isDefaultEndpoint && options.apiKey === undefined
@@ -65,21 +146,27 @@ export async function resolveQueryDecisionContext(options: DecisionModelOptions 
   if (client.config.apiKeyFile) {
     try {
       await access(client.config.apiKeyFile);
-    } catch {
-      throw new Error("Decision model credential file could not be read");
+    } catch (error) {
+      throw new QmdError(
+        "decision_credential_unreadable",
+        "Decision model credential file could not be read",
+        { cause: sanitizeDecisionErrorCause(error, options.apiKey) },
+      );
     }
   }
   let apiKey: string | undefined;
   try {
     apiKey = await client.resolveApiKey();
   } catch (error) {
-    if (error instanceof DecisionError) throw new Error(error.message);
+    if (error instanceof DecisionError) {
+      throw new QmdError(error.code, error.message, { cause: sanitizeDecisionErrorCause(error, options.apiKey) });
+    }
     throw error;
   }
   if (!apiKey) throw new Error(missingCredentialMessage);
   const resolvedModel = client.config.model;
   const scope = isDefaultEndpoint && resolvedModel === DEFAULT_DECISIONS_MODEL ? resolvedModel : `${resolvedModel}@${endpoint}`;
-  return { client, apiKey, policy: `${scope}:query-v1` };
+  return { client, apiKey, policy: `${scope}:query-v1`, retries, retryBaseDelayMs };
 }
 
 const USEFULNESS_QUESTIONS = {
@@ -135,22 +222,53 @@ export async function judgeQueryExcerpt(
     timeContext: { asOf: string; sessionStartedFrom?: string; sessionStartedTo?: string };
     candidate: { excerpt: string; sourcePath: string; modifiedAt?: string };
   },
-  options: { client: DecisionClient; apiKey: string; timeoutMs: number; signal: AbortSignal },
+  options: {
+    client: DecisionClient;
+    apiKey: string;
+    timeoutMs: number;
+    signal: AbortSignal;
+    retries?: number;
+    retryBaseDelayMs?: number;
+  },
 ): Promise<QueryJudgment> {
-  try {
-    const result = await options.client.decide(state, USEFULNESS_QUESTIONS, {
-      apiKey: options.apiKey,
-      timeoutMs: options.timeoutMs,
-      signal: options.signal,
-    });
-    return toQueryJudgment(result.answers.usefulness);
-  } catch (error) {
-    const cancelledOrTimedOut = options.signal.aborted ||
-      (error instanceof DecisionError && (error.code === "timeout" || error.code === "cancelled"));
-    throw new Error(
-      cancelledOrTimedOut
-        ? "Decision model query cancelled or timed out"
-        : "Decision model query scoring failed; use vsearch for local search",
-    );
+  const retries = options.retries ?? 0;
+  if (!Number.isInteger(retries) || retries < 0) {
+    throw new Error("Decision model retries must be a non-negative integer");
   }
+  const retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  if (!Number.isInteger(retryBaseDelayMs) || retryBaseDelayMs < 0) {
+    throw new Error("Decision model retryBaseDelayMs must be a non-negative integer");
+  }
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const result = await options.client.decide(state, USEFULNESS_QUESTIONS, {
+        apiKey: options.apiKey,
+        timeoutMs: options.timeoutMs,
+        signal: options.signal,
+      });
+      return toQueryJudgment(result.answers.usefulness);
+    } catch (error) {
+      lastError = error;
+      if (attempt < retries && isRetryableDecisionError(error, options.signal)) {
+        const delayMs = retryBaseDelayMs * (2 ** attempt);
+        await sleepAbortable(delayMs, options.signal);
+        if (!options.signal.aborted) {
+          continue;
+        }
+      }
+      break;
+    }
+  }
+
+  const cancelledOrTimedOut = options.signal.aborted ||
+    (lastError instanceof DecisionError && (lastError.code === "timeout" || lastError.code === "cancelled"));
+  throw new QmdError(
+    cancelledOrTimedOut ? "decision_timeout" : "decision_failed",
+    cancelledOrTimedOut
+      ? "Decision model query cancelled or timed out"
+      : "Decision model query scoring failed; use vsearch for local search",
+    { cause: sanitizeDecisionErrorCause(lastError, options.apiKey) },
+  );
 }

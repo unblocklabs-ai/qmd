@@ -43,7 +43,6 @@ import {
   getDefaultLlamaCpp,
   formatQueryForEmbedding,
   formatDocForEmbedding,
-  withLLMSessionForLlm,
   DEFAULT_EMBED_MODEL_URI,
   EMBED_CONTEXT_SIZE,
   DEFAULT_RERANK_MODEL_URI,
@@ -51,15 +50,42 @@ import {
   type RerankDocument,
   type ILLMSession,
 } from "./llm.js";
+import { EmbedError, isEmbedError } from "./errors.js";
+import {
+  clearAllEmbeddingInputs,
+  cleanupInactiveEmbeddingInputs,
+  ensureEmbeddingInputCacheTables,
+  gcUnreferencedEmbeddingInputs,
+  releaseDocumentEmbeddingInputs,
+  transferDocumentEmbeddingInputs,
+} from "./embedding/input-cache.js";
+import {
+  runEmbedJob,
+  type EmbedFailure,
+  type EmbedFailureStage,
+  type EmbedOptions,
+  type EmbedProgress,
+  type EmbedResult,
+  type EmbedStopReason,
+  type EmbeddingDoc,
+  type PendingEmbeddingDoc,
+  type ScopedHashProtection,
+} from "./embedding/job.js";
+export type {
+  EmbedFailure,
+  EmbedFailureStage,
+  EmbedOptions,
+  EmbedProgress,
+  EmbedResult,
+  EmbedStopReason,
+};
 import type {
   NamedCollection,
   CollectionConfig,
   ContextMap,
 } from "./collections.js";
 import {
-  chunkMarkdownSemantically,
   SEMANTIC_CHUNKING_VERSION,
-  withSpeakerContext,
 } from "./semantic-chunking.js";
 
 // =============================================================================
@@ -227,7 +253,6 @@ export function normalizeContentForIndex(content: string, filename: string): str
 export const DEFAULT_MULTI_GET_MAX_BYTES = 64 * 1024; // 64KB
 export const DEFAULT_EMBED_MAX_DOCS_PER_BATCH = 64;
 export const DEFAULT_EMBED_MAX_BATCH_BYTES = 64 * 1024 * 1024; // 64MB
-const DEFAULT_EMBED_MAX_DURATION_MS = 30 * 60 * 1000; // 30 minutes; see EmbedOptions.maxDurationMs
 
 const EMBED_FINGERPRINT_PROBE_QUERY = "__qmd_embedding_query_probe__";
 const EMBED_FINGERPRINT_PROBE_TITLE = "__qmd_embedding_title_probe__";
@@ -1397,6 +1422,8 @@ function initializeDatabase(db: Database): void {
 
   ensureEmptyEmbeddingTable(db);
 
+  ensureEmbeddingInputCacheTables(db);
+
   // Store collections — makes the DB self-contained (no external config needed)
   db.exec(`
     CREATE TABLE IF NOT EXISTS store_collections (
@@ -1708,7 +1735,7 @@ export type Store = {
 
   // Search
   searchFTS: (query: string, limit?: number, collectionName?: string | readonly string[], allowedPaths?: AllowedDocumentPaths) => SearchResult[];
-  searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths) => Promise<SearchResult[]>;
+  searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths, onEmbedError?: (error: EmbedError) => void) => Promise<SearchResult[]>;
 
   // Query expansion & reranking
   expandQuery: (query: string, model?: string) => Promise<ExpandedQuery[]>;
@@ -1790,95 +1817,6 @@ export async function reindexCollection(
     collectionName,
     options,
   );
-}
-
-type EmbedFailure = {
-  path: string;
-  hash: string;
-  seq: number;
-  attempts: number;
-  reason: string;
-};
-
-export type EmbedProgress = {
-  chunksEmbedded: number;
-  totalChunks: number;
-  bytesProcessed: number;
-  totalBytes: number;
-  /** Active failed chunks still awaiting a successful retry. */
-  errors: number;
-  failures?: EmbedFailure[];
-};
-
-export type EmbedResult = {
-  docsProcessed: number;
-  chunksEmbedded: number;
-  /** Active failed chunks that did not recover after retries. */
-  errors: number;
-  failures?: EmbedFailure[];
-  durationMs: number;
-  /** Recognized structural-only chunks omitted during this embedding pass. */
-  structuralChunksOmitted?: number;
-};
-
-export type EmbedOptions = {
-  force?: boolean;
-  model?: string;
-  /**
-   * Restrict embedding to documents in a single collection.
-   * When omitted, all pending documents across every collection are embedded.
-   */
-  collection?: string;
-  maxDocsPerBatch?: number;
-  maxBatchBytes?: number;
-  chunkStrategy?: ChunkStrategy;
-  /**
-   * Max wall-clock duration for the whole embed session, in milliseconds. When the
-   * cap is reached, remaining document batches are skipped (re-run `qmd embed` to
-   * continue). A value <= 0 disables the cap. Defaults to
-   * {@link DEFAULT_EMBED_MAX_DURATION_MS} (30 minutes).
-   */
-  maxDurationMs?: number;
-  signal?: AbortSignal;
-  onProgress?: (info: EmbedProgress) => void;
-};
-
-type PendingEmbeddingDoc = {
-  hash: string;
-  path: string;
-  bytes: number;
-};
-
-type EmbeddingDoc = PendingEmbeddingDoc & {
-  body: string;
-};
-
-type ChunkItem = {
-  hash: string;
-  path: string;
-  title: string;
-  text: string;
-  seq: number;
-  pos: number;
-  chunkLen: number;
-  tokens: number;
-  bytes: number;
-  expectedTotalChunks: number;
-};
-
-function validatePositiveIntegerOption(name: string, value: number | undefined, fallback: number): number {
-  if (value === undefined) return fallback;
-  if (!Number.isInteger(value) || value < 1) {
-    throw new Error(`${name} must be a positive integer`);
-  }
-  return value;
-}
-
-function resolveEmbedOptions(options?: EmbedOptions): Required<Pick<EmbedOptions, "maxDocsPerBatch" | "maxBatchBytes">> {
-  return {
-    maxDocsPerBatch: validatePositiveIntegerOption("maxDocsPerBatch", options?.maxDocsPerBatch, DEFAULT_EMBED_MAX_DOCS_PER_BATCH),
-    maxBatchBytes: validatePositiveIntegerOption("maxBatchBytes", options?.maxBatchBytes, DEFAULT_EMBED_MAX_BATCH_BYTES),
-  };
 }
 
 const CONTENT_VECTOR_DESIRED_COLUMNS: { name: string; definition: string }[] = [
@@ -2081,19 +2019,6 @@ function hasEmbeddingVectorsFor(db: Database, hash: string, model: string, finge
   `).get(hash, model, fingerprint) != null);
 }
 
-type ScopedHashProtection = {
-  collection: string;
-  activeModel: string;
-  activeFingerprint: string;
-};
-
-/**
- * A5: Protect a shared hash during a scoped embed ONLY when the scoped run
- * targets a non-active custom model/fingerprint override AND another active
- * collection currently holds live vectors for the store's active model/fingerprint.
- * When the store's active model/strategy itself upgraded, stale shared hashes
- * MUST migrate so per-collection embed loops converge to 0 pending.
- */
 function shouldProtectSharedHash(
   db: Database,
   hash: string,
@@ -2202,37 +2127,6 @@ function getPendingEmbeddingDocs(
   });
 }
 
-function buildEmbeddingBatches(
-  docs: PendingEmbeddingDoc[],
-  maxDocsPerBatch: number,
-  maxBatchBytes: number,
-): PendingEmbeddingDoc[][] {
-  const batches: PendingEmbeddingDoc[][] = [];
-  let currentBatch: PendingEmbeddingDoc[] = [];
-  let currentBytes = 0;
-
-  for (const doc of docs) {
-    const docBytes = Math.max(0, doc.bytes);
-    const wouldExceedDocs = currentBatch.length >= maxDocsPerBatch;
-    const wouldExceedBytes = currentBatch.length > 0 && (currentBytes + docBytes) > maxBatchBytes;
-
-    if (wouldExceedDocs || wouldExceedBytes) {
-      batches.push(currentBatch);
-      currentBatch = [];
-      currentBytes = 0;
-    }
-
-    currentBatch.push(doc);
-    currentBytes += docBytes;
-  }
-
-  if (currentBatch.length > 0) {
-    batches.push(currentBatch);
-  }
-
-  return batches;
-}
-
 function getEmbeddingDocsForBatch(db: Database, batch: PendingEmbeddingDoc[]): EmbeddingDoc[] {
   if (batch.length === 0) return [];
 
@@ -2259,412 +2153,41 @@ export async function generateEmbeddings(
   store: Store,
   options?: EmbedOptions
 ): Promise<EmbedResult> {
-  const signal = options?.signal;
-  signal?.throwIfAborted();
   const db = store.db;
-  const llm = getLlm(store);
-  const activeModel = llm.embedModelName ?? DEFAULT_EMBED_MODEL;
-  const model = options?.model ?? activeModel;
-  const storedChunkStrategy = getEmbeddingChunkStrategy(db);
-  const chunkStrategy = options?.chunkStrategy ?? storedChunkStrategy;
-  if (options?.collection && options.chunkStrategy && options.chunkStrategy !== storedChunkStrategy) {
-    throw new Error("Changing chunk strategy requires embedding the full index; omit --collection");
-  }
-  // #2: Validate all options BEFORE persisting chunk strategy or mutating embeddings.
-  const { maxDocsPerBatch, maxBatchBytes } = resolveEmbedOptions(options);
-  const fingerprint = getEmbeddingFingerprint(model, chunkStrategy);
-  const activeFingerprint = getEmbeddingFingerprint(activeModel, chunkStrategy);
-  const scopedProtection: ScopedHashProtection | undefined = options?.collection
-    ? { collection: options.collection, activeModel, activeFingerprint }
-    : undefined;
-  const now = new Date().toISOString();
-  const encoder = new TextEncoder();
-
-  // #2: Defer both clearAllEmbeddings (force) and setEmbeddingChunkStrategy until
-  // after vector dimension validation succeeds against the first embedded chunk.
-  let docsToEmbed = options?.force
-    ? getForcedEmbeddingDocs(db, options?.collection, model, chunkStrategy)
-    : getPendingEmbeddingDocs(db, options?.collection, model, chunkStrategy);
-  if (scopedProtection) {
-    docsToEmbed = docsToEmbed.filter(doc => !shouldProtectSharedHash(
-      db, doc.hash, model, fingerprint, scopedProtection,
-    ));
-  }
-
-  if (docsToEmbed.length === 0) {
-    if (options?.force) {
-      clearAllEmbeddings(db, options?.collection);
-    }
-    setEmbeddingChunkStrategy(db, chunkStrategy);
-    return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
-  }
-  const totalBytes = docsToEmbed.reduce((sum, doc) => sum + Math.max(0, doc.bytes), 0);
-  const totalDocs = docsToEmbed.length;
-  const startTime = Date.now();
-  let structuralChunksOmitted = 0;
-
-  // Use store's LlamaCpp or global singleton, wrapped in a session
-  const embedModelUri = model;
-
-  // Create a session manager for this llm instance
-  const result = await withLLMSessionForLlm(llm, (session) => llm.withEmbeddingPool(async () => {
-    let chunksEmbedded = 0;
-    let bytesProcessed = 0;
-    let totalChunks = 0;
-    let vectorTableInitialized = false;
-    let forceClearPending = Boolean(options?.force);
-    let strategyPersisted = chunkStrategy === storedChunkStrategy;
-    let exitedEarlyOnInvalidSession = false;
-    const deferredEmptyHashes = new Set<string>();
-    const BATCH_SIZE = 32;
-    const flushPreparedHashes = (prepared: Iterable<string>, empty: Iterable<string>) => {
-      for (const hash of prepared) {
-        removeStaleEmbeddingChunks(db, hash, model, fingerprint, scopedProtection);
-        db.prepare("DELETE FROM content_embedding_empty WHERE hash = ? AND model = ?").run(hash, model);
-      }
-      for (const hash of empty) {
-        db.prepare(`
-          INSERT INTO content_embedding_empty (hash, model, embed_fingerprint)
-          SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM documents WHERE hash = ? AND active = 1)
-        `).run(hash, model, fingerprint, hash);
-      }
-    };
-    const RETRY_AFTER_SUCCESSFUL_CHUNKS = 64;
-    const MAX_RETRY_ATTEMPTS = 3;
-    const failures = new Map<string, EmbedFailure>();
-    const retryQueue = new Map<string, ChunkItem>();
-    let successesSinceRetry = 0;
-
-    const failureList = () => [...failures.values()];
-    const activeErrorCount = () => failures.size;
-    const chunkKey = (chunk: ChunkItem) => `${chunk.hash}:${chunk.seq}`;
-    const persistChunk = (chunk: ChunkItem, embedding: number[]) => insertEmbedding(
-      db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding), model, now,
-      chunk.expectedTotalChunks, fingerprint, chunk.chunkLen, true,
-    );
-    const reasonFromError = (error: unknown) => {
-      const raw = error instanceof Error ? error.message : String(error);
-      return raw.length > 180 ? `${raw.slice(0, 177)}...` : raw;
-    };
-    const recordFailure = (chunk: ChunkItem, reason: string) => {
-      const key = chunkKey(chunk);
-      const previous = failures.get(key);
-      failures.set(key, {
-        path: chunk.path,
-        hash: chunk.hash,
-        seq: chunk.seq,
-        attempts: (previous?.attempts ?? 0) + 1,
-        reason,
-      });
-      retryQueue.set(key, chunk);
-    };
-    const clearFailure = (chunk: ChunkItem) => {
-      const key = chunkKey(chunk);
-      failures.delete(key);
-      retryQueue.delete(key);
-    };
-    const tryEmbedChunk = async (chunk: ChunkItem): Promise<boolean> => {
-      if (signal?.aborted) return false;
-      try {
-        const text = formatDocForEmbedding(chunk.text, chunk.title, embedModelUri);
-        const result = await session.embed(text, { model });
-        if (signal?.aborted) return false;
-        if (!result) {
-          recordFailure(chunk, "embedding returned no vector");
-          return false;
-        }
-        if (persistChunk(chunk, result.embedding)) {
-          chunksEmbedded++;
-          successesSinceRetry++;
-        }
-        clearFailure(chunk);
-        return true;
-      } catch (error) {
-        if (signal?.aborted) return false;
-        recordFailure(chunk, reasonFromError(error));
-        return false;
-      }
-    };
-    const retryFailedChunks = async (force = false) => {
-      if (!session.isValid || retryQueue.size === 0) return;
-      if (!force && successesSinceRetry < RETRY_AFTER_SUCCESSFUL_CHUNKS) return;
-      successesSinceRetry = 0;
-
-      // Normal mode: one retry pass after enough unrelated chunks succeeded.
-      // Force mode: we have run out of other chunks for this batch, so keep
-      // retrying outstanding failures until they recover or hit the cap. The
-      // cap prevents endless loops on permanently bad chunks.
-      do {
-        let retried = 0;
-        for (const [key, chunk] of [...retryQueue]) {
-          if (signal?.aborted) return;
-          const failure = failures.get(key);
-          if (!failure || failure.attempts >= MAX_RETRY_ATTEMPTS) continue;
-          retried++;
-          await tryEmbedChunk(chunk);
-        }
-        if (!force || retried === 0) break;
-      } while (session.isValid && [...retryQueue].some(([key]) => {
-        const failure = failures.get(key);
-        return !!failure && failure.attempts < MAX_RETRY_ATTEMPTS;
-      }));
-    };
-    const batches = buildEmbeddingBatches(docsToEmbed, maxDocsPerBatch, maxBatchBytes);
-
-    for (const batchMeta of batches) {
-      signal?.throwIfAborted();
-      // Abort early if session has been invalidated
-      if (!session.isValid) {
-        exitedEarlyOnInvalidSession = true;
-        console.warn(`⚠ Session expired — skipping remaining document batches`);
-        break;
-      }
-
-      const batchDocs = getEmbeddingDocsForBatch(db, batchMeta);
-      const batchChunks: ChunkItem[] = [];
-      const expectedChunksByHash = new Map<string, number>();
-      const preparedDocHashes: string[] = [];
-      const emptyDocHashes: string[] = [];
-      const batchBytes = batchMeta.reduce((sum, doc) => sum + Math.max(0, doc.bytes), 0);
-
-      for (const doc of batchDocs) {
-        signal?.throwIfAborted();
-        const title = extractTitle(doc.body, doc.path);
-        let chunks: { text: string; pos: number; tokens: number }[];
-        if (chunkStrategy === "semantic") {
-          const { detectLanguage } = await import("./ast.js");
-          chunks = detectLanguage(doc.path)
-            ? await chunkDocumentByTokens(
-              doc.body,
-              undefined, undefined, undefined,
-              doc.path,
-              "auto",
-              session.signal,
-            )
-            : await chunkMarkdownSemantically(doc.body, doc.path, {
-              signal: session.signal,
-              onStructuralOmission: () => { structuralChunksOmitted++; },
-              countTokens: async (text) => (await llm.tokenize(text)).length,
-              embedBatch: async (texts) => {
-                const results = await session.embedBatch(
-                  texts.map(text => formatDocForEmbedding(text, undefined, embedModelUri)),
-                  { model },
-                );
-                return results.map((result) => {
-                  if (!result) throw new Error("semantic boundary embedding returned no vector");
-                  return result.embedding;
-                });
-              },
-            });
-        } else {
-          chunks = await chunkDocumentByTokens(
-            doc.body,
-            undefined, undefined, undefined,
-            doc.path,
-            chunkStrategy,
-            session.signal,
-          );
-        }
-
-        signal?.throwIfAborted();
-        if (session.signal.aborted) {
-          throw new Error("Embedding aborted before writing chunks");
-        }
-        preparedDocHashes.push(doc.hash);
-        if (chunks.length === 0) {
-          emptyDocHashes.push(doc.hash);
-        }
-
-        for (let seq = 0; seq < chunks.length; seq++) {
-          batchChunks.push({
-            hash: doc.hash,
-            path: doc.path,
-            title,
-            text: chunkStrategy === "semantic" ? withSpeakerContext(doc.body, chunks[seq]!.pos, chunks[seq]!.text) : chunks[seq]!.text,
-            seq,
-            pos: chunks[seq]!.pos,
-            chunkLen: chunks[seq]!.text.length,
-            tokens: chunks[seq]!.tokens,
-            bytes: encoder.encode(chunks[seq]!.text).length,
-            expectedTotalChunks: chunks.length,
-          });
-        }
-        expectedChunksByHash.set(doc.hash, chunks.length);
-      }
-
-      totalChunks += batchChunks.length;
-
-      // #2: Verify vector table & dimension compatibility BEFORE clearing vectors,
-      // persisting a new chunkStrategy, deleting stale vectors, or writing empty markers.
-      if (!vectorTableInitialized && batchChunks.length > 0) {
-        const firstChunk = batchChunks[0]!;
-        const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title, embedModelUri);
-        const firstResult = await session.embed(firstText, { model });
-        signal?.throwIfAborted();
-        if (!firstResult) {
-          throw new Error("Failed to get embedding dimensions from first chunk");
-        }
-        const dims = firstResult.embedding.length;
-        if (forceClearPending) {
-          if (options?.collection && hasVectorsOutsideScopedClear(db, options.collection)) {
-            // Other collections keep vectors_vec alive; validate dimensions BEFORE clearing.
-            store.ensureVecTable(dims);
-            clearAllEmbeddings(db, options.collection);
-          } else {
-            // Unscoped force (or sole collection) drops and recreates vectors_vec for the new dims.
-            clearAllEmbeddings(db, options?.collection);
-            store.ensureVecTable(dims);
-          }
-          forceClearPending = false;
-        } else {
-          store.ensureVecTable(dims);
-        }
-        vectorTableInitialized = true;
-        if (!strategyPersisted) {
-          setEmbeddingChunkStrategy(db, chunkStrategy);
-          strategyPersisted = true;
-        }
-        if (deferredEmptyHashes.size > 0) {
-          flushPreparedHashes(deferredEmptyHashes, deferredEmptyHashes);
-          deferredEmptyHashes.clear();
-        }
-      }
-
-      if (batchChunks.length === 0) {
-        if (!vectorTableInitialized || forceClearPending) {
-          // Buffer zero-chunk docs until dimension validation and any pending force clear finish.
-          for (const hash of emptyDocHashes) deferredEmptyHashes.add(hash);
-        } else {
-          flushPreparedHashes(preparedDocHashes, emptyDocHashes);
-        }
-        bytesProcessed += batchBytes;
-        options?.onProgress?.({ chunksEmbedded, totalChunks, bytesProcessed, totalBytes, errors: activeErrorCount(), failures: failureList() });
-        continue;
-      }
-
-      // Clean stale vectors and empty markers only after dimension compatibility is verified.
-      flushPreparedHashes(preparedDocHashes, emptyDocHashes);
-
-      const totalBatchChunkBytes = batchChunks.reduce((sum, chunk) => sum + chunk.bytes, 0);
-      let batchChunkBytesProcessed = 0;
-
-      for (let batchStart = 0; batchStart < batchChunks.length; batchStart += BATCH_SIZE) {
-        if (signal?.aborted) break;
-        // Abort early if session has been invalidated (e.g. max duration exceeded)
-        if (!session.isValid) {
-          const remainingChunks = batchChunks.slice(batchStart);
-          for (const chunk of remainingChunks) recordFailure(chunk, "LLM session expired before embedding chunk");
-          console.warn(`⚠ Session expired — skipping ${remainingChunks.length} remaining chunks`);
-          break;
-        }
-
-        // Abort early if active error rate is too high (>80% of attempted chunks failed)
-        const processed = chunksEmbedded + activeErrorCount();
-        if (processed >= BATCH_SIZE && activeErrorCount() > processed * 0.8) {
-          const remainingChunks = batchChunks.slice(batchStart);
-          for (const chunk of remainingChunks) recordFailure(chunk, "embedding aborted because error rate was too high");
-          console.warn(`⚠ Error rate too high (${activeErrorCount()}/${processed}) — aborting embedding`);
-          break;
-        }
-
-        const batchEnd = Math.min(batchStart + BATCH_SIZE, batchChunks.length);
-        const chunkBatch = batchChunks.slice(batchStart, batchEnd);
-        const texts = chunkBatch.map(chunk => formatDocForEmbedding(chunk.text, chunk.title, embedModelUri));
-
-        try {
-          const embeddings = await session.embedBatch(texts, { model });
-          if (signal?.aborted) break;
-          const inserted = insertEmbeddings(db, chunkBatch.flatMap((chunk, i) => {
-            const embedding = embeddings[i];
-            return embedding ? [{
-              hash: chunk.hash, seq: chunk.seq, pos: chunk.pos, embedding: new Float32Array(embedding.embedding),
-              totalChunks: chunk.expectedTotalChunks, chunkLen: chunk.chunkLen,
-            }] : [];
-          }), model, now, fingerprint, true);
-          chunksEmbedded += inserted;
-          successesSinceRetry += inserted;
-          for (const [i, chunk] of chunkBatch.entries()) {
-            if (embeddings[i]) clearFailure(chunk);
-            else recordFailure(chunk, "batch embedding returned no vector");
-            batchChunkBytesProcessed += chunk.bytes;
-          }
-          await retryFailedChunks();
-        } catch (error) {
-          if (signal?.aborted) break;
-          // Batch failed — try individual embeddings as fallback. If an
-          // individual retry succeeds, any prior failure for that chunk is
-          // cleared, so the visible error count reflects outstanding failures.
-          const batchReason = reasonFromError(error);
-          if (!session.isValid) {
-            for (const chunk of chunkBatch) recordFailure(chunk, `batch failed and session expired: ${batchReason}`);
-            batchChunkBytesProcessed += chunkBatch.reduce((sum, c) => sum + c.bytes, 0);
-          } else {
-            for (const chunk of chunkBatch) {
-              if (signal?.aborted) break;
-              await tryEmbedChunk(chunk);
-              batchChunkBytesProcessed += chunk.bytes;
-              await retryFailedChunks();
-            }
-          }
-        }
-
-        if (signal?.aborted) break;
-        const proportionalBytes = totalBatchChunkBytes === 0
-          ? batchBytes
-          : Math.min(batchBytes, Math.round((batchChunkBytesProcessed / totalBatchChunkBytes) * batchBytes));
-        options?.onProgress?.({
-          chunksEmbedded,
-          totalChunks,
-          bytesProcessed: bytesProcessed + proportionalBytes,
-          totalBytes,
-          errors: activeErrorCount(),
-          failures: failureList(),
-        });
-      }
-
-      await retryFailedChunks(true);
-
-      const removedPartialChunks = removeIncompleteEmbeddings(db, expectedChunksByHash, model);
-      if (removedPartialChunks > 0) {
-        chunksEmbedded = Math.max(0, chunksEmbedded - removedPartialChunks);
-      }
-      signal?.throwIfAborted();
-
-      bytesProcessed += batchBytes;
-      options?.onProgress?.({ chunksEmbedded, totalChunks, bytesProcessed, totalBytes, errors: activeErrorCount(), failures: failureList() });
-    }
-
-    // Only flush trailing force-clear, strategy persistence, and buffered zero-chunk
-    // empty markers when the loop completed normally (not on early session expiry or abort).
-    if (!exitedEarlyOnInvalidSession && !signal?.aborted) {
-      if (forceClearPending) {
-        clearAllEmbeddings(db, options?.collection);
-        forceClearPending = false;
-      }
-      if (!strategyPersisted) {
-        setEmbeddingChunkStrategy(db, chunkStrategy);
-        strategyPersisted = true;
-      }
-      if (deferredEmptyHashes.size > 0) {
-        flushPreparedHashes(deferredEmptyHashes, deferredEmptyHashes);
-        deferredEmptyHashes.clear();
-      }
-    }
-
-    return { chunksEmbedded, errors: activeErrorCount(), failures: failureList() };
-  }), { maxDuration: options?.maxDurationMs ?? DEFAULT_EMBED_MAX_DURATION_MS, name: 'generateEmbeddings', signal }).catch((error: unknown) => {
-    signal?.throwIfAborted();
-    throw error;
-  });
-
-  return {
-    docsProcessed: totalDocs,
-    chunksEmbedded: result.chunksEmbedded,
-    structuralChunksOmitted,
-    errors: result.errors,
-    failures: result.failures,
-    durationMs: Date.now() - startTime,
-  };
+  return runEmbedJob(
+    {
+      db,
+      getLlm: () => getLlm(store),
+      defaultEmbedModel: DEFAULT_EMBED_MODEL,
+      defaultMaxDocsPerBatch: DEFAULT_EMBED_MAX_DOCS_PER_BATCH,
+      defaultMaxBatchBytes: DEFAULT_EMBED_MAX_BATCH_BYTES,
+      chunkSizeTokens: CHUNK_SIZE_TOKENS,
+      chunkOverlapTokens: CHUNK_OVERLAP_TOKENS,
+      chunkWindowTokens: CHUNK_WINDOW_TOKENS,
+      ensureVecTable: (dimensions) => store.ensureVecTable(dimensions),
+      getEmbeddingChunkStrategy: () => getEmbeddingChunkStrategy(db),
+      setEmbeddingChunkStrategy: (strategy) => setEmbeddingChunkStrategy(db, strategy),
+      getEmbeddingFingerprint: (model, chunkStrategy) => getEmbeddingFingerprint(model, chunkStrategy),
+      getForcedEmbeddingDocs: (collection, model, chunkStrategy) => getForcedEmbeddingDocs(db, collection, model, chunkStrategy),
+      getPendingEmbeddingDocs: (collection, model, chunkStrategy) => getPendingEmbeddingDocs(db, collection, model, chunkStrategy),
+      shouldProtectSharedHash: (hash, targetModel, targetFingerprint, protection) =>
+        shouldProtectSharedHash(db, hash, targetModel, targetFingerprint, protection),
+      hasVectorsOutsideScopedClear: (collection) => hasVectorsOutsideScopedClear(db, collection),
+      clearAllEmbeddings: (collection) => clearAllEmbeddings(db, collection),
+      getEmbeddingDocsForBatch: (batch) => getEmbeddingDocsForBatch(db, batch),
+      extractTitle,
+      chunkDocumentByTokens,
+      removeStaleEmbeddingChunks: (hash, model, fingerprint, protection) =>
+        removeStaleEmbeddingChunks(db, hash, model, fingerprint, protection),
+      insertEmbeddings: (rows, model, embeddedAt, fingerprint, requireActiveDocument) =>
+        insertEmbeddings(db, rows, model, embeddedAt, fingerprint, requireActiveDocument),
+      insertEmbedding: (hash, seq, pos, embedding, model, embeddedAt, totalChunks, fingerprint, chunkLen, requireActiveDocument) =>
+        insertEmbedding(db, hash, seq, pos, embedding, model, embeddedAt, totalChunks, fingerprint, chunkLen, requireActiveDocument),
+      removeIncompleteEmbeddings: (expectedChunksByHash, model) =>
+        removeIncompleteEmbeddings(db, expectedChunksByHash, model),
+    },
+    options,
+  );
 }
 
 /**
@@ -2719,7 +2242,7 @@ export function createStore(dbPath?: string): Store {
 
     // Search
     searchFTS: (query, limit, collectionName, allowedPaths) => searchFTS(db, query, limit, collectionName, allowedPaths),
-    searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), trace, allowedPaths),
+    searchVec: (query: string, model: string, limit?: number, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths, onEmbedError?: (error: EmbedError) => void) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, getLlm(store), trace, allowedPaths, onEmbedError),
 
     // Query expansion & reranking
     expandQuery: (query: string, model?: string) => expandQuery(query, model ?? store.llm?.generateModelName ?? DEFAULT_QUERY_MODEL, db, store.llm),
@@ -3080,12 +2603,19 @@ export function deleteInactiveDocuments(db: Database): number {
  * remain referenced until deleteInactiveDocuments() hard-deletes them.
  * Returns the number of orphaned content hashes deleted.
  */
-export function cleanupOrphanedContent(db: Database): number {
+function cleanupOrphanedContentInternal(db: Database, deferEmbeddingInputGc: boolean): number {
   const result = db.prepare(`
     DELETE FROM content
     WHERE hash NOT IN (SELECT DISTINCT hash FROM documents)
   `).run();
+  if (!deferEmbeddingInputGc) {
+    cleanupInactiveEmbeddingInputs(db);
+  }
   return result.changes;
+}
+
+export function cleanupOrphanedContent(db: Database): number {
+  return cleanupOrphanedContentInternal(db, false);
 }
 
 /**
@@ -3128,11 +2658,14 @@ export function countOrphanedVectors(db: Database): number {
  * Remove orphaned vector embeddings that are not referenced by any active document.
  * Returns the number of orphaned embedding chunks deleted.
  */
-export function cleanupOrphanedVectors(db: Database): number {
+function cleanupOrphanedVectorsInternal(db: Database, deferEmbeddingInputGc: boolean): number {
   // sqlite-vec may not be loaded (e.g. Bun's bun:sqlite lacks loadExtension).
   // The vectors_vec virtual table can appear in sqlite_master from a prior
   // session, but querying it without the vec0 module loaded will crash (#380).
   if (!isSqliteVecAvailable()) {
+    if (!deferEmbeddingInputGc) {
+      cleanupInactiveEmbeddingInputs(db);
+    }
     return 0;
   }
 
@@ -3143,6 +2676,9 @@ export function cleanupOrphanedVectors(db: Database): number {
   try {
     db.prepare(`SELECT 1 FROM vectors_vec LIMIT 0`).get();
   } catch {
+    if (!deferEmbeddingInputGc) {
+      cleanupInactiveEmbeddingInputs(db);
+    }
     return 0;
   }
 
@@ -3165,32 +2701,38 @@ export function cleanupOrphanedVectors(db: Database): number {
     // timeout. Nested callers still get a savepoint.
     const cleanup = db.transaction(() => {
       const orphaned = (db.prepare(ORPHANED_VECTOR_COUNT_SQL).get() as { c: number }).c;
-      if (orphaned === 0) {
-        return 0;
+      if (orphaned > 0) {
+        // Delete from vectors_vec first
+        db.exec(`
+          DELETE FROM vectors_vec WHERE hash_seq IN (
+            SELECT cv.hash || '_' || cv.seq FROM content_vectors cv
+            WHERE NOT EXISTS (
+              SELECT 1 FROM documents d WHERE d.hash = cv.hash AND d.active = 1
+            )
+          )
+        `);
+
+        // Delete from content_vectors
+        db.exec(`
+          DELETE FROM content_vectors WHERE hash NOT IN (
+            SELECT hash FROM documents WHERE active = 1
+          )
+        `);
       }
 
-      // Delete from vectors_vec first
-      db.exec(`
-        DELETE FROM vectors_vec WHERE hash_seq IN (
-          SELECT cv.hash || '_' || cv.seq FROM content_vectors cv
-          WHERE NOT EXISTS (
-            SELECT 1 FROM documents d WHERE d.hash = cv.hash AND d.active = 1
-          )
-        )
-      `);
-
-      // Delete from content_vectors
-      db.exec(`
-        DELETE FROM content_vectors WHERE hash NOT IN (
-          SELECT hash FROM documents WHERE active = 1
-        )
-      `);
+      if (!deferEmbeddingInputGc) {
+        cleanupInactiveEmbeddingInputs(db);
+      }
 
       return orphaned;
     });
 
     return cleanup.immediate();
   });
+}
+
+export function cleanupOrphanedVectors(db: Database): number {
+  return cleanupOrphanedVectorsInternal(db, false);
 }
 
 /**
@@ -3259,7 +2801,28 @@ function documentHash(content: string): string {
 
 export type ProjectedDocumentMetadata = { title?: string; createdAt?: string; modifiedAt?: string };
 export type ProjectedDocument = ProjectedDocumentMetadata & { path: string; content: string };
-export type ProjectedSyncOptions = { embed?: boolean; chunkStrategy?: ChunkStrategy; cleanup?: boolean; signal?: AbortSignal };
+export type ProjectedSyncOptions = {
+  embed?: boolean;
+  chunkStrategy?: ChunkStrategy;
+  cleanup?: boolean;
+  signal?: AbortSignal;
+  /** Max wall-clock duration for the embed step in ms (0 = unlimited). */
+  maxDurationMs?: number;
+  /**
+   * How to handle document-local embedding failures when `embed: true`.
+   * - `"throw"` (default): throw on embedding failures (backward compatible).
+   * - `"report"`: return the committed sync together with `embedResult` without throwing.
+   */
+  onEmbedFailure?: "throw" | "report";
+};
+export type ProjectedSyncResult = {
+  upserted: number;
+  unchanged: number;
+  retracted: number;
+  embedded: number;
+  generation: number;
+  embedResult?: EmbedResult;
+};
 
 export function getCollectionGeneration(db: Database, collection: string): number {
   return db.prepare("SELECT generation FROM collection_generations WHERE collection = ?")
@@ -3303,6 +2866,9 @@ function writeProjectedDocument(db: Database, collection: string, doc: Projected
     if (previous) {
       db.prepare("UPDATE documents SET hash = ?, title = ?, created_at = ?, modified_at = ?, active = 1 WHERE id = ?")
         .run(hash, title, createdAt, modifiedAt, previous.id);
+      if (previous.active && previous.hash !== hash) {
+        transferDocumentEmbeddingInputs(db, previous.hash, hash);
+      }
       rebuildDocumentFTS(db, previous.id);
     } else {
       insertDocument(db, collection, doc.path, title, hash, createdAt, modifiedAt);
@@ -3337,10 +2903,12 @@ export async function syncProjectedCollection(
   collection: string,
   docs: Iterable<ProjectedDocument>,
   options?: ProjectedSyncOptions,
-) {
+): Promise<ProjectedSyncResult> {
   const db = store.db;
   const signal = options?.signal;
   signal?.throwIfAborted();
+  const willEmbed = Boolean(options?.embed);
+  const runCleanupAfter = options?.cleanup ?? true;
   const result = db.transaction(() => {
     requireProjectedCollection(db, collection);
     if (options?.embed && options.chunkStrategy && options.chunkStrategy !== getEmbeddingChunkStrategy(db)) {
@@ -3373,8 +2941,11 @@ export async function syncProjectedCollection(
     }
 
     let cleaned = 0;
-    if (options?.cleanup ?? true) {
-      const vectors = cleanupOrphanedVectors(db);
+    if (runCleanupAfter) {
+      // Edited documents already transferred input-cache ownership from oldHash -> newHash
+      // in writeProjectedDocument (Fable #1), so cleanup preserves active edited prefixes
+      // while immediately purging 100% of retracted documents' cached vectors.
+      const vectors = cleanupOrphanedVectorsInternal(db, false);
       if (!vectors && countOrphanedVectors(db) > 0) {
         throw new Error("Cannot clean projected embeddings without sqlite-vec");
       }
@@ -3384,7 +2955,7 @@ export async function syncProjectedCollection(
         WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = content_embedding_empty.hash AND d.active = 1)
       `).run().changes;
       cleaned += db.prepare("DELETE FROM documents WHERE collection = ? AND active = 0").run(collection).changes;
-      cleaned += cleanupOrphanedContent(db);
+      cleaned += cleanupOrphanedContentInternal(db, false);
     }
     const generation = upserted || retracted || cleaned
       ? bumpCollectionGeneration(db, collection, now) : getCollectionGeneration(db, collection);
@@ -3392,11 +2963,37 @@ export async function syncProjectedCollection(
   }).immediate();
 
   // The corpus and its acknowledgement commit before running model inference.
-  const embeddings = options?.embed
-    ? await generateEmbeddings(store, { collection, chunkStrategy: options.chunkStrategy, signal })
-    : undefined;
-  if (embeddings?.errors) {
-    throw new Error(`Projected collection '${collection}' has ${embeddings.errors} failed embedding chunks`);
+  let embeddings: EmbedResult | undefined;
+  if (willEmbed) {
+    try {
+      embeddings = await generateEmbeddings(store, {
+        collection,
+        chunkStrategy: options?.chunkStrategy,
+        signal,
+        maxDurationMs: options?.maxDurationMs,
+      });
+    } finally {
+      if (runCleanupAfter) {
+        cleanupInactiveEmbeddingInputs(db);
+      }
+    }
+  }
+
+  const onEmbedFailure = options?.onEmbedFailure ?? "throw";
+  if (onEmbedFailure === "report") {
+    return {
+      ...result,
+      embedded: embeddings?.chunksEmbedded ?? 0,
+      ...(embeddings ? { embedResult: embeddings } : {}),
+    };
+  }
+  if (embeddings && !embeddings.complete) {
+    if (embeddings.errors > 0) {
+      throw new Error(`Projected collection '${collection}' has ${embeddings.errors} failed embedding chunks`);
+    }
+    throw new Error(
+      `Projected collection '${collection}' embedding did not complete (${embeddings.stopReason}, ${embeddings.docsRemaining} remaining)`,
+    );
   }
   return { ...result, embedded: embeddings?.chunksEmbedded ?? 0 };
 }
@@ -3612,8 +3209,12 @@ function updateDocument(
   hash: string,
   modifiedAt: string
 ): void {
+  const previous = db.prepare(`SELECT hash, active FROM documents WHERE id = ?`).get(documentId) as { hash: string; active: number } | undefined;
   db.prepare(`UPDATE documents SET title = ?, hash = ?, modified_at = ? WHERE id = ?`)
     .run(title, hash, modifiedAt, documentId);
+  if (previous && previous.active === 1 && previous.hash !== hash) {
+    transferDocumentEmbeddingInputs(db, previous.hash, hash);
+  }
   rebuildDocumentFTS(db, documentId);
 }
 
@@ -3749,9 +3350,10 @@ export async function chunkDocumentByTokens(
   windowTokens: number = CHUNK_WINDOW_TOKENS,
   filepath?: string,
   chunkStrategy: ChunkStrategy = "regex",
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  tokenizer?: Pick<LlamaCpp, "tokenize" | "detokenize">,
 ): Promise<{ text: string; pos: number; tokens: number }[]> {
-  const llm = getDefaultLlamaCpp();
+  const llm = tokenizer ?? getDefaultLlamaCpp();
 
   // Use moderate chars/token estimate (prose ~4, code ~2, mixed ~3)
   // If chunks exceed limit, they'll be re-split with actual ratio
@@ -4828,11 +4430,46 @@ function vectorScanScope(db: Database, limit: number, collectionName: Collection
   return { names, requestedLimit };
 }
 
-export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string | readonly string[], session?: ILLMSession, precomputedEmbedding?: number[], llm?: LlamaCpp, trace?: VectorSearchTrace, allowedPaths?: AllowedDocumentPaths): Promise<SearchResult[]> {
+export async function searchVec(
+  db: Database,
+  query: string,
+  model: string,
+  limit: number = 20,
+  collectionName?: string | readonly string[],
+  session?: ILLMSession,
+  precomputedEmbedding?: number[],
+  llm?: LlamaCpp,
+  trace?: VectorSearchTrace,
+  allowedPaths?: AllowedDocumentPaths,
+  onEmbedError?: (error: EmbedError) => void,
+): Promise<SearchResult[]> {
   const scope = vectorScanScope(db, limit, collectionName, trace);
   if (!scope) return [];
   const embeddingStart = performance.now();
-  const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session, llm);
+  let embedding: number[] | null = precomputedEmbedding ?? null;
+  if (!embedding) {
+    try {
+      embedding = await getEmbedding(query, model, true, session, llm);
+      if (!embedding && onEmbedError) {
+        const llmInstance = llm ?? getDefaultLlamaCpp();
+        onEmbedError(
+          llmInstance.lastEmbedError
+          ?? new EmbedError("backend_unavailable", "Query embedding returned no vector"),
+        );
+      }
+    } catch (error) {
+      if (!onEmbedError) throw error;
+      const embedError = isEmbedError(error)
+        ? error
+        : new EmbedError(
+            error instanceof Error && error.name === "AbortError" ? "aborted" : "backend_unavailable",
+            error instanceof Error ? error.message : String(error),
+            { cause: error },
+          );
+      onEmbedError(embedError);
+      embedding = null;
+    }
+  }
   trace?.({ stage: "embedding", durationMs: performance.now() - embeddingStart });
   if (!embedding) return [];
   // Ranks, hydrated rows and winning bodies come from one snapshot.
@@ -5030,6 +4667,82 @@ function scanVectorMatches(db: Database, embedding: readonly number[], model: st
 // Embeddings
 // =============================================================================
 
+export type QueryEmbeddingResult =
+  | { kind: "ready"; embedding: number[]; model: string }
+  | { kind: "index_empty" }
+  | { kind: "failed"; error: EmbedError };
+
+/**
+ * Embed a query string with a discriminated outcome distinguishing a cold/empty vector
+ * index from an actual model load/inference failure (#5 / U5).
+ */
+export async function embedQueryForStore(
+  store: Store,
+  text: string,
+  options?: { model?: string; signal?: AbortSignal },
+): Promise<QueryEmbeddingResult> {
+  if (options?.signal?.aborted) {
+    const reason = options.signal.reason;
+    return {
+      kind: "failed",
+      error: isEmbedError(reason)
+        ? reason
+        : new EmbedError("aborted", reason instanceof Error ? reason.message : "Query embedding aborted", { cause: reason }),
+    };
+  }
+
+  const hasVecTable = Boolean(
+    store.db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get(),
+  );
+  if (!hasVecTable) {
+    return { kind: "index_empty" };
+  }
+  const hasAnyVectors = withLazyContentVectorMigration(
+    store.db,
+    () => Boolean(store.db.prepare(`SELECT 1 FROM content_vectors LIMIT 1`).get()),
+  );
+  if (!hasAnyVectors) {
+    return { kind: "index_empty" };
+  }
+
+  const llm = getLlm(store);
+  const model = options?.model ?? llm.embedModelName;
+  const formattedText = formatQueryForEmbedding(text, model);
+  try {
+    const useStrict = typeof llm.embedStrict === "function"
+      && (Object.prototype.hasOwnProperty.call(llm, "embedStrict") || llm.embed === LlamaCpp.prototype.embed);
+    let result: { embedding: number[]; model: string } | null;
+    if (useStrict) {
+      result = await llm.embedStrict(formattedText, { model, isQuery: true });
+    } else {
+      result = await llm.embed(formattedText, { model, isQuery: true });
+    }
+    if (options?.signal?.aborted) {
+      const reason = options.signal.reason;
+      return {
+        kind: "failed",
+        error: new EmbedError("aborted", reason instanceof Error ? reason.message : "Query embedding aborted", { cause: reason }),
+      };
+    }
+    if (!result) {
+      return {
+        kind: "failed",
+        error: llm.lastEmbedError ?? new EmbedError("backend_unavailable", "Query embedding returned no vector"),
+      };
+    }
+    return { kind: "ready", embedding: result.embedding, model: result.model };
+  } catch (error) {
+    const embedError = isEmbedError(error)
+      ? error
+      : new EmbedError(
+          error instanceof Error && error.name === "AbortError" ? "aborted" : "backend_unavailable",
+          error instanceof Error ? error.message : String(error),
+          { cause: error },
+        );
+    return { kind: "failed", error: embedError };
+  }
+}
+
 async function getEmbedding(text: string, model: string, isQuery: boolean, session?: ILLMSession, llmOverride?: LlamaCpp): Promise<number[] | null> {
   // Format text using the appropriate prompt template
   const formattedText = isQuery ? formatQueryForEmbedding(text, model) : formatDocForEmbedding(text, undefined, model);
@@ -5086,6 +4799,7 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
       db.exec(`DELETE FROM content_vectors`);
       db.exec(`DELETE FROM content_embedding_empty`);
       db.exec(`DROP TABLE IF EXISTS vectors_vec`);
+      clearAllEmbeddingInputs(db);
     }).immediate();
     return;
   }
@@ -5102,7 +4816,24 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
       )
   `;
 
+  // Astra #10: Also release input-cache ownership for inactive/retracted hashes in this
+  // collection that are not referenced by any active document in another collection.
+  const collectionCacheReleaseQuery = `
+    SELECT DISTINCT d.hash
+    FROM documents d
+    WHERE d.collection = ?
+      AND NOT EXISTS (
+        SELECT 1 FROM documents d2
+        WHERE d2.hash = d.hash
+          AND d2.active = 1
+          AND d2.collection != d.collection
+      )
+  `;
+
   withLazyContentVectorMigration(db, () => db.transaction(() => {
+    const cacheReleaseHashes = (db.prepare(collectionCacheReleaseQuery).all(collection) as Array<{ hash: string }>)
+      .map(row => row.hash);
+
     const vecTableExists = db
       .prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='vectors_vec'`)
       .get();
@@ -5125,6 +4856,11 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
       WHERE hash IN (${exclusiveHashesQuery})
     `).run(collection);
     db.prepare(`DELETE FROM content_embedding_empty WHERE hash IN (${exclusiveHashesQuery})`).run(collection);
+
+    if (cacheReleaseHashes.length > 0) {
+      releaseDocumentEmbeddingInputs(db, cacheReleaseHashes);
+    }
+    gcUnreferencedEmbeddingInputs(db);
 
     const remaining = db
       .prepare(`SELECT COUNT(*) AS n FROM content_vectors`)
@@ -5177,7 +4913,7 @@ function insertEmbeddings(
       if (requireActiveDocument) {
         let active = activeByHash.get(row.hash);
         if (active === undefined) {
-          active = activeStmt.get(row.hash) !== undefined;
+          active = activeStmt.get(row.hash) != null;
           activeByHash.set(row.hash, active);
         }
         if (!active) continue;
@@ -6201,6 +5937,8 @@ export interface HybridQueryOptions {
   skipRerank?: boolean;     // explicit local-only reciprocal-rank ordering
   chunkStrategy?: ChunkStrategy;
   hooks?: SearchHooks;
+  /** Invoked when a retrieval lane degrades (e.g., vector embedding fails) while search continues. */
+  onDegraded?: (info: { lane: "vec"; error: EmbedError }) => void;
 }
 
 export interface HybridQueryResult {

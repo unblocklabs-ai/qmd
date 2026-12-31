@@ -141,21 +141,26 @@ async function benchTranscriptAppend(workDir, fakeLlm, stats) {
     await store.syncProjectedCollection(
       "sessions",
       [{ path: "session-001.md", content: initialContent }],
-      { embed: true, chunkStrategy: "semantic" },
+      { embed: false },
     );
+    await store.embed({ chunkStrategy: "semantic" });
     const initialDurationMs = roundMs(performance.now() - t0);
     const initialEmbedCalls = stats.embedCalls;
 
     stats.embedCalls = 0;
     stats.embedBatchInvocations = 0;
 
+    // Exercise unblock-memory's real sequence: sync(embed: false) -> purge -> embed().
     const appendedContent = buildTranscript(301);
     const t1 = performance.now();
     await store.syncProjectedCollection(
       "sessions",
       [{ path: "session-001.md", content: appendedContent }],
-      { embed: true, chunkStrategy: "semantic" },
+      { embed: false },
     );
+    store.internal.cleanupOrphanedVectors();
+    store.internal.cleanupOrphanedContent();
+    await store.embed({ chunkStrategy: "semantic" });
     const appendDurationMs = roundMs(performance.now() - t1);
     const appendEmbedCalls = stats.embedCalls;
 

@@ -2181,20 +2181,35 @@ async function vectorIndex(
 
     const totalTimeSec = result.durationMs / 1000;
 
-    if (result.chunksEmbedded === 0 && result.docsProcessed === 0) {
+    if (result.chunksEmbedded === 0 && result.docsProcessed === 0 && result.complete) {
       console.log(`${c.green}✓ No non-empty documents to embed.${c.reset}`);
-    } else {
-      console.log(`\r${c.green}${renderProgressBar(100)}${c.reset} ${c.bold}100%${c.reset}                                    `);
-      console.log(`\n${c.green}✓ Done!${c.reset} Embedded ${c.bold}${result.chunksEmbedded}${c.reset} chunks from ${c.bold}${result.docsProcessed}${c.reset} documents in ${c.bold}${formatETA(totalTimeSec)}${c.reset}`);
+    } else if (!result.complete) {
+      const totalAttemptable = result.docsProcessed + result.docsRemaining;
+      const processedPct = totalAttemptable > 0
+        ? Math.min(99, Math.round((result.docsProcessed / totalAttemptable) * 100))
+        : 0;
+      console.log(`\r${c.yellow}${renderProgressBar(processedPct)}${c.reset} ${c.bold}${processedPct}%${c.reset}                                    `);
+      if (result.stopReason === "deadline") {
+        console.log(`\n${c.yellow}⚠ Stopped early (time limit reached).${c.reset} Embedded ${c.bold}${result.chunksEmbedded}${c.reset} chunks from ${c.bold}${result.docsEmbedded}${c.reset} documents (${c.bold}${result.docsRemaining}${c.reset} remaining) in ${c.bold}${formatETA(totalTimeSec)}${c.reset}. Run ${c.cyan}qmd embed${c.reset} again to continue.`);
+      } else if (result.stopReason === "backend_unavailable") {
+        console.log(`\n${c.yellow}⚠ Stopped early (embedding backend unavailable).${c.reset} Embedded ${c.bold}${result.chunksEmbedded}${c.reset} chunks from ${c.bold}${result.docsEmbedded}${c.reset} documents (${c.bold}${result.docsRemaining}${c.reset} remaining) in ${c.bold}${formatETA(totalTimeSec)}${c.reset}`);
+      } else {
+        console.log(`\n${c.yellow}⚠ Completed with failures.${c.reset} Embedded ${c.bold}${result.chunksEmbedded}${c.reset} chunks from ${c.bold}${result.docsEmbedded}${c.reset} documents (${c.bold}${result.docsFailed}${c.reset} failed, ${c.bold}${result.docsRemaining}${c.reset} remaining) in ${c.bold}${formatETA(totalTimeSec)}${c.reset}`);
+      }
       if (result.errors > 0) {
-        console.log(`${c.yellow}⚠ ${formatCount(result.errors)} chunks still failed after retries${c.reset}`);
+        console.log(`${c.yellow}⚠ ${formatCount(result.errors)} failures${c.reset}`);
         for (const failure of (result.failures ?? []).slice(0, 8)) {
-          console.log(`  ${c.dim}${failure.path}#${failure.seq} (${failure.attempts} attempts): ${failure.reason}${c.reset}`);
+          const loc = failure.seq >= 0 ? `${failure.path}#${failure.seq}` : `${failure.path} (${failure.stage})`;
+          console.log(`  ${c.dim}${loc} (${failure.attempts} attempts): ${failure.reason}${c.reset}`);
         }
         if ((result.failures?.length ?? 0) > 8) {
           console.log(`  ${c.dim}...and ${formatCount((result.failures?.length ?? 0) - 8)} more${c.reset}`);
         }
       }
+    } else {
+      console.log(`\r${c.green}${renderProgressBar(100)}${c.reset} ${c.bold}100%${c.reset}                                    `);
+      const reusedSuffix = result.chunksReused > 0 ? ` (${c.dim}${result.chunksReused} reused${c.reset})` : "";
+      console.log(`\n${c.green}✓ Done!${c.reset} Embedded ${c.bold}${result.chunksEmbedded}${c.reset} chunks${reusedSuffix} from ${c.bold}${result.docsProcessed}${c.reset} documents in ${c.bold}${formatETA(totalTimeSec)}${c.reset}`);
     }
 
     closeDb();
@@ -3622,6 +3637,7 @@ async function checkEmbeddingVectorSamples(db: Database, model: string, fingerpr
           sample.path,
           getEmbeddingChunkStrategy(db),
           session.signal,
+          getStore().llm ?? getDefaultLlamaCpp(),
         ))[sample.seq]?.text;
       if (!storedText) {
         mismatches.push(`${shortHashSeq(hashSeq)}: chunk no longer exists`);

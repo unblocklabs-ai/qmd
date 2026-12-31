@@ -43,6 +43,7 @@ export default defineConfig({
     "anti-slop/no-unknown-type-aliases": "error",
     "anti-slop/no-shape-in-symbol-names": "error",
     "anti-slop/no-object-parameters": "error",
+    "anti-slop/no-unregistered-qmd-env": "error",
 
     // SQLite row casts and CLI/MCP boundaries are full of these; enabling
     // them now would be hundreds of noisy hits rather than a useful fence.
@@ -54,4 +55,12 @@ export default defineConfig({
     "anti-slop/no-known-value-widening": "off",
     "anti-slop/no-unsafe-dictionary-type": "off",
   },
+  overrides: [
+    {
+      files: ["scripts/**"],
+      rules: {
+        "anti-slop/no-unregistered-qmd-env": "off",
+      },
+    },
+  ],
 });
