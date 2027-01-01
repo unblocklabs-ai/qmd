@@ -3509,16 +3509,25 @@ async function checkEmbeddingVectorSamples(db: Database, model: string, fingerpr
     return { ok: false, details: "no vector table to test; please run qmd embed again" };
   }
 
-  const samples = db.prepare(`
-    SELECT cv.hash, cv.seq, cv.pos, cv.chunk_len, c.doc AS body, MIN(d.path) AS path
+  // Sample chunk metadata first and hydrate content.doc only for the chosen LIMIT rows
+  // so multi-MB documents with thousands of chunks never duplicate c.doc in SQLite's sorter.
+  const sampledChunks = db.prepare(`
+    SELECT cv.hash, cv.seq, cv.pos, cv.chunk_len, MIN(d.path) AS path
     FROM content_vectors cv
     JOIN documents d ON d.hash = cv.hash AND d.active = 1
-    JOIN content c ON c.hash = cv.hash
     WHERE cv.model = ? AND cv.embed_fingerprint = ?
-    GROUP BY cv.hash, cv.seq, c.doc
+    GROUP BY cv.hash, cv.seq
     ORDER BY random()
     LIMIT ?
-  `).all(model, fingerprint, sampleSize) as { hash: string; seq: number; pos: number; chunk_len: number; body: string; path: string }[];
+  `).all(model, fingerprint, sampleSize) as { hash: string; seq: number; pos: number; chunk_len: number; path: string }[];
+
+  const readDocStmt = db.prepare(`SELECT doc FROM content WHERE hash = ?`);
+  const samples: { hash: string; seq: number; pos: number; chunk_len: number; body: string; path: string }[] = [];
+  for (const chunk of sampledChunks) {
+    const contentRow = readDocStmt.get(chunk.hash) as { doc: string } | undefined;
+    if (!contentRow) continue;
+    samples.push({ ...chunk, body: contentRow.doc });
+  }
 
   if (samples.length === 0) {
     return { ok: false, details: "no current embedded chunks to test; please run qmd embed again" };

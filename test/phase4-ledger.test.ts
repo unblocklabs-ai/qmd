@@ -944,6 +944,56 @@ describe("Phase 4 Embedding Ledger — v1 -> v2 Backfill Migration, Backup Valid
     expect(removePreMigrationBackup(dbPath)).toBe(false);
     expect(removePreMigrationBackup(":memory:")).toBe(false);
   });
+
+  test("migrateToEmbeddingLedger migrates heavily chunked large documents per-hash without joining content.doc across chunks", async () => {
+    const dir = await makeTempDir("migrate-large-per-hash");
+    const dbPath = join(dir, "index.sqlite");
+    const db = createV1BaseDb(dbPath);
+
+    const model = "hf:test/v1-embed.gguf";
+    const fp = "v2-large-chunked";
+    const embeddedAt = "2026-12-30T12:00:00.000Z";
+
+    db.exec(`CREATE VIRTUAL TABLE vectors_vec USING vec0(hash_seq TEXT PRIMARY KEY, embedding float[4] distance_metric=cosine)`);
+
+    // 400 chunks covering a 400 KB document — joining c.doc across chunks would duplicate 160 MB
+    // in SQLite's sorter; per-hash migration reads content.doc once and stays O(1 doc).
+    const chunkLen = 1000;
+    const chunkCount = 400;
+    const largeDoc = Array.from({ length: chunkCount }, (_, i) => `${String(i).padStart(4, "0")}${"x".repeat(chunkLen - 4)}`).join("");
+    insertDoc(db, { hash: "large-doc", doc: largeDoc, path: "large-transcript.md" });
+
+    // Also include an orphan content_vectors hash with no matching content row to confirm it is skipped.
+    const insertCv = db.prepare(`
+      INSERT INTO content_vectors (hash, seq, pos, chunk_len, model, embed_fingerprint, total_chunks, embedded_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertVec = db.prepare(`INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`);
+    const vec = unitVec([1, 0, 0, 0]);
+    db.transaction(() => {
+      for (let seq = 0; seq < chunkCount; seq++) {
+        insertCv.run("large-doc", seq, seq * chunkLen, chunkLen, model, fp, chunkCount, embeddedAt);
+        insertVec.run(`large-doc_${seq}`, vec);
+      }
+      insertCv.run("orphan-hash", 0, 0, 10, model, fp, 1, embeddedAt);
+      insertVec.run("orphan-hash_0", vec);
+    })();
+
+    const migration = migrateToEmbeddingLedger(db, { dbPath, createBackup: false });
+    expect(migration.migrated).toBe(true);
+    expect(migration.spacesMigrated).toBe(1);
+    expect(migration.manifestsMigrated).toBe(1);
+    // Identical vectors dedupe into 1 chunk_vectors row while preserving all 400 manifest_chunks spans.
+    expect(migration.vectorsMigrated).toBe(1);
+
+    const space = findEmbedSpace(db, model);
+    expect(space).not.toBeNull();
+    const spans = getServingManifestSpans(db, "large-doc", space!.id);
+    expect(spans).toHaveLength(chunkCount);
+    expect(spans![0]).toEqual({ seq: 0, pos: 0, len: chunkLen });
+    expect(spans![chunkCount - 1]).toEqual({ seq: chunkCount - 1, pos: (chunkCount - 1) * chunkLen, len: chunkLen });
+    expect(getServingManifestSpans(db, "orphan-hash", space!.id)).toBeNull();
+  });
 });
 
 describe("Phase 4 Embedding Ledger — Active-Doc Drift Detection & Legacy Mirror Sync", () => {

@@ -1399,8 +1399,6 @@ export function migrateToEmbeddingLedger(
 
       if (hasModel) {
         type LegacyCvRow = {
-          hash: string;
-          doc: string;
           seq: number;
           pos: number;
           chunk_len: number;
@@ -1410,27 +1408,55 @@ export function migrateToEmbeddingLedger(
           embedded_at: string;
         };
 
-        const cvRows = db.prepare(`
-          SELECT
-            cv.hash,
-            c.doc,
-            ${hasSeq ? "cv.seq" : "0"} AS seq,
-            ${hasPos ? "cv.pos" : "0"} AS pos,
-            ${hasChunkLen ? "cv.chunk_len" : "0"} AS chunk_len,
-            cv.model,
-            ${hasEmbedFp ? "cv.embed_fingerprint" : "''"} AS embed_fingerprint,
-            ${hasTotalChunks ? "cv.total_chunks" : "1"} AS total_chunks,
-            ${hasEmbeddedAt ? "cv.embedded_at" : "''"} AS embedded_at
-          FROM content_vectors cv
-          JOIN content c ON c.hash = cv.hash
-          ORDER BY cv.hash ASC, cv.model ASC, embed_fingerprint ASC, seq ASC
-        `).all<LegacyCvRow>();
+        // Iterate one distinct content hash at a time instead of joining `content.doc`
+        // across every chunk row before sorting: a single multi-MB transcript with
+        // thousands of chunks would otherwise multiply `c.doc` by chunk count in SQLite's
+        // temp sorter and V8 heap (tens of GB on production DBs).
+        const distinctHashes = db.prepare(`
+          SELECT DISTINCT hash FROM content_vectors ORDER BY hash ASC
+        `).all<{ hash: string }>();
 
+        const readDocStmt = db.prepare(`SELECT doc FROM content WHERE hash = ?`);
+        const readCvForHashStmt = db.prepare(`
+          SELECT
+            ${hasSeq ? "seq" : "0"} AS seq,
+            ${hasPos ? "pos" : "0"} AS pos,
+            ${hasChunkLen ? "chunk_len" : "0"} AS chunk_len,
+            model,
+            ${hasEmbedFp ? "embed_fingerprint" : "''"} AS embed_fingerprint,
+            ${hasTotalChunks ? "total_chunks" : "1"} AS total_chunks,
+            ${hasEmbeddedAt ? "embedded_at" : "''"} AS embedded_at
+          FROM content_vectors
+          WHERE hash = ?
+          ORDER BY model ASC, embed_fingerprint ASC, seq ASC
+        `);
         const readVecStmt = db.prepare(`SELECT embedding FROM vectors_vec WHERE hash_seq = ?`);
+        const existingServingStmt = db.prepare(`
+          SELECT 1 FROM doc_manifests
+          WHERE doc_hash = ? AND space_id = ? AND serving = 1
+          LIMIT 1
+        `);
+        const upsertManifestStmt = db.prepare(`
+          INSERT INTO doc_manifests (
+            doc_hash, space_id, chunker_fp, state, serving, attempts, last_error, retry_after, updated_at
+          ) VALUES (?, ?, ?, 'complete', 1, 0, NULL, NULL, ?)
+          ON CONFLICT(doc_hash, space_id, chunker_fp) DO UPDATE SET
+            state = 'complete',
+            serving = 1,
+            attempts = 0,
+            last_error = NULL,
+            retry_after = NULL,
+            updated_at = excluded.updated_at
+        `);
+        const selectManifestIdStmt = db.prepare(`
+          SELECT id FROM doc_manifests
+          WHERE doc_hash = ? AND space_id = ? AND chunker_fp = ?
+        `);
+        const deleteManifestChunksStmt = db.prepare(`
+          DELETE FROM manifest_chunks WHERE manifest_id = ?
+        `);
 
         type GroupEntry = {
-          hash: string;
-          doc: string;
           model: string;
           embedFingerprint: string;
           embeddedAt: string;
@@ -1443,175 +1469,163 @@ export function migrateToEmbeddingLedger(
           }>;
         };
 
-        const groups = new Map<string, GroupEntry>();
-        const brokenGroupKeys = new Set<string>();
+        for (const { hash } of distinctHashes) {
+          const contentRow = readDocStmt.get<{ doc: string }>(hash);
+          if (!contentRow) continue;
+          const doc = contentRow.doc;
+          const cvRows = readCvForHashStmt.all<LegacyCvRow>(hash);
+          if (cvRows.length === 0) continue;
 
-        for (const row of cvRows) {
-          if (!row.model) continue;
-          const groupKey = `${row.hash}\0${row.model}\0${row.embed_fingerprint}`;
-          if (brokenGroupKeys.has(groupKey)) continue;
+          const groups = new Map<string, GroupEntry>();
+          const brokenGroupKeys = new Set<string>();
 
-          const vecRow = readVecStmt.get<{ embedding?: Uint8Array }>(`${row.hash}_${row.seq}`);
-          if (!vecRow?.embedding || !(vecRow.embedding instanceof Uint8Array)) {
-            brokenGroupKeys.add(groupKey);
-            groups.delete(groupKey);
-            continue;
-          }
-          const decoded = decodeEmbeddingBlob(vecRow.embedding, legacyVecDims ?? undefined);
-          if (!decoded) {
-            brokenGroupKeys.add(groupKey);
-            groups.delete(groupKey);
-            continue;
-          }
+          for (const row of cvRows) {
+            if (!row.model) continue;
+            const groupKey = `${row.model}\0${row.embed_fingerprint}`;
+            if (brokenGroupKeys.has(groupKey)) continue;
 
-          let group = groups.get(groupKey);
-          if (!group) {
-            group = {
-              hash: row.hash,
-              doc: row.doc,
-              model: row.model,
-              embedFingerprint: row.embed_fingerprint,
-              embeddedAt: row.embedded_at || now,
-              rows: [],
-            };
-            groups.set(groupKey, group);
-          }
-          if (row.embedded_at && row.embedded_at > group.embeddedAt) {
-            group.embeddedAt = row.embedded_at;
-          }
-          group.rows.push({
-            seq: Number(row.seq),
-            pos: Number(row.pos),
-            len: Number(row.chunk_len),
-            totalChunks: Number(row.total_chunks),
-            embedding: decoded,
-          });
-        }
-
-        // Keep only complete, contiguous groups with valid source coverage, choosing at most
-        // one serving manifest per (doc_hash, space_key) (latest embedded_at wins).
-        const bestByDocSpace = new Map<string, GroupEntry>();
-
-        for (const group of groups.values()) {
-          if (group.rows.length === 0) continue;
-          group.rows.sort((a, b) => a.seq - b.seq);
-
-          const expectedDims = group.rows[0]!.embedding.length;
-          let maxTotalChunks = 0;
-          let explicitTotalChunks: number | null = null;
-          let valid = true;
-
-          for (let i = 0; i < group.rows.length; i++) {
-            const item = group.rows[i]!;
-            if (item.seq !== i) {
-              valid = false;
-              break;
-            }
-            if (item.embedding.length !== expectedDims) {
-              valid = false;
-              break;
-            }
-            if (item.totalChunks > 1) {
-              if (explicitTotalChunks !== null && explicitTotalChunks !== item.totalChunks) {
-                valid = false;
-                break;
-              }
-              explicitTotalChunks = item.totalChunks;
-            }
-            if (item.totalChunks > maxTotalChunks) maxTotalChunks = item.totalChunks;
-
-            if (hasChunkLen) {
-              if (item.pos < 0 || item.len <= 0 || item.pos + item.len > group.doc.length) {
-                valid = false;
-                break;
-              }
-            }
-          }
-          if (!valid) continue;
-          if (group.rows.length < maxTotalChunks) continue;
-          if (explicitTotalChunks !== null && group.rows.length !== explicitTotalChunks) continue;
-
-          // Match getStoredChunkSpans (A1 / Astra #7): non-semantic spans must cover the
-          // full document without non-whitespace gaps or truncated tails.
-          if (hasChunkLen && !isSemanticFp(group.model, group.embedFingerprint)) {
-            if (!hasCompleteNonSemanticCoverage(group.doc, group.rows)) {
+            const vecRow = readVecStmt.get<{ embedding?: Uint8Array }>(`${hash}_${row.seq}`);
+            if (!vecRow?.embedding || !(vecRow.embedding instanceof Uint8Array)) {
+              brokenGroupKeys.add(groupKey);
+              groups.delete(groupKey);
               continue;
             }
-          }
-
-          const formatFp = resolveFormatFp(group.model);
-          const docSpaceKey = `${group.hash}\0${group.model}\0${formatFp}\0${expectedDims}`;
-          const prev = bestByDocSpace.get(docSpaceKey);
-          if (
-            !prev
-            || group.embeddedAt > prev.embeddedAt
-            || (group.embeddedAt === prev.embeddedAt && group.embedFingerprint > prev.embedFingerprint)
-          ) {
-            bestByDocSpace.set(docSpaceKey, group);
-          }
-        }
-
-        for (const group of bestByDocSpace.values()) {
-          const formatFp = resolveFormatFp(group.model);
-          const dims = group.rows[0]!.embedding.length;
-          const space = getOrCreateSpace(group.model, formatFp, dims);
-          const vecTable = spaceVecTableName(space.id);
-          const chunkerFp = group.embedFingerprint || "legacy-v1";
-
-          const existingServing = db.prepare(`
-            SELECT 1 FROM doc_manifests
-            WHERE doc_hash = ? AND space_id = ? AND serving = 1
-            LIMIT 1
-          `).get(group.hash, space.id);
-          if (existingServing != null) continue;
-
-          const vectorIds: number[] = [];
-          for (const item of group.rows) {
-            const inputHash = computeMigratedInputHash(item.embedding);
-            const existingVec = findChunkVectorStmt.get<{ id: number }>(space.id, inputHash);
-            let vectorId: number;
-            if (existingVec) {
-              vectorId = Number(existingVec.id);
-            } else {
-              const info = insertChunkVectorStmt.run(
-                space.id,
-                inputHash,
-                encodeEmbeddingBlob(item.embedding),
-                group.embeddedAt || now,
-              );
-              vectorId = Number(info.lastInsertRowid);
-              vectorsMigrated += 1;
+            const decoded = decodeEmbeddingBlob(vecRow.embedding, legacyVecDims ?? undefined);
+            if (!decoded) {
+              brokenGroupKeys.add(groupKey);
+              groups.delete(groupKey);
+              continue;
             }
-            upsertSpaceVecRow(db, vecTable, vectorId, item.embedding);
-            vectorIds.push(vectorId);
+
+            let group = groups.get(groupKey);
+            if (!group) {
+              group = {
+                model: row.model,
+                embedFingerprint: row.embed_fingerprint,
+                embeddedAt: row.embedded_at || now,
+                rows: [],
+              };
+              groups.set(groupKey, group);
+            }
+            if (row.embedded_at && row.embedded_at > group.embeddedAt) {
+              group.embeddedAt = row.embedded_at;
+            }
+            group.rows.push({
+              seq: Number(row.seq),
+              pos: Number(row.pos),
+              len: Number(row.chunk_len),
+              totalChunks: Number(row.total_chunks),
+              embedding: decoded,
+            });
           }
 
-          db.prepare(`
-            INSERT INTO doc_manifests (
-              doc_hash, space_id, chunker_fp, state, serving, attempts, last_error, retry_after, updated_at
-            ) VALUES (?, ?, ?, 'complete', 1, 0, NULL, NULL, ?)
-            ON CONFLICT(doc_hash, space_id, chunker_fp) DO UPDATE SET
-              state = 'complete',
-              serving = 1,
-              attempts = 0,
-              last_error = NULL,
-              retry_after = NULL,
-              updated_at = excluded.updated_at
-          `).run(group.hash, space.id, chunkerFp, group.embeddedAt || now);
+          // Keep only complete, contiguous groups with valid source coverage, choosing at most
+          // one serving manifest per (doc_hash, space_key) (latest embedded_at wins).
+          const bestBySpace = new Map<string, GroupEntry>();
 
-          const manifestRow = db.prepare(`
-            SELECT id FROM doc_manifests
-            WHERE doc_hash = ? AND space_id = ? AND chunker_fp = ?
-          `).get<{ id: number }>(group.hash, space.id, chunkerFp);
-          if (!manifestRow) continue;
+          for (const group of groups.values()) {
+            if (group.rows.length === 0) continue;
+            group.rows.sort((a, b) => a.seq - b.seq);
 
-          const manifestId = Number(manifestRow.id);
-          db.prepare(`DELETE FROM manifest_chunks WHERE manifest_id = ?`).run(manifestId);
-          for (let i = 0; i < group.rows.length; i++) {
-            const item = group.rows[i]!;
-            insertManifestChunkStmt.run(manifestId, item.seq, item.pos, item.len, vectorIds[i]!);
+            const expectedDims = group.rows[0]!.embedding.length;
+            let maxTotalChunks = 0;
+            let explicitTotalChunks: number | null = null;
+            let valid = true;
+
+            for (let i = 0; i < group.rows.length; i++) {
+              const item = group.rows[i]!;
+              if (item.seq !== i) {
+                valid = false;
+                break;
+              }
+              if (item.embedding.length !== expectedDims) {
+                valid = false;
+                break;
+              }
+              if (item.totalChunks > 1) {
+                if (explicitTotalChunks !== null && explicitTotalChunks !== item.totalChunks) {
+                  valid = false;
+                  break;
+                }
+                explicitTotalChunks = item.totalChunks;
+              }
+              if (item.totalChunks > maxTotalChunks) maxTotalChunks = item.totalChunks;
+
+              if (hasChunkLen) {
+                if (item.pos < 0 || item.len <= 0 || item.pos + item.len > doc.length) {
+                  valid = false;
+                  break;
+                }
+              }
+            }
+            if (!valid) continue;
+            if (group.rows.length < maxTotalChunks) continue;
+            if (explicitTotalChunks !== null && group.rows.length !== explicitTotalChunks) continue;
+
+            // Match getStoredChunkSpans (A1 / Astra #7): non-semantic spans must cover the
+            // full document without non-whitespace gaps or truncated tails.
+            if (hasChunkLen && !isSemanticFp(group.model, group.embedFingerprint)) {
+              if (!hasCompleteNonSemanticCoverage(doc, group.rows)) {
+                continue;
+              }
+            }
+
+            const formatFp = resolveFormatFp(group.model);
+            const spaceKey = `${group.model}\0${formatFp}\0${expectedDims}`;
+            const prev = bestBySpace.get(spaceKey);
+            if (
+              !prev
+              || group.embeddedAt > prev.embeddedAt
+              || (group.embeddedAt === prev.embeddedAt && group.embedFingerprint > prev.embedFingerprint)
+            ) {
+              bestBySpace.set(spaceKey, group);
+            }
           }
-          manifestsMigrated += 1;
+
+          for (const group of bestBySpace.values()) {
+            const formatFp = resolveFormatFp(group.model);
+            const dims = group.rows[0]!.embedding.length;
+            const space = getOrCreateSpace(group.model, formatFp, dims);
+            const vecTable = spaceVecTableName(space.id);
+            const chunkerFp = group.embedFingerprint || "legacy-v1";
+
+            const existingServing = existingServingStmt.get(hash, space.id);
+            if (existingServing != null) continue;
+
+            const vectorIds: number[] = [];
+            for (const item of group.rows) {
+              const inputHash = computeMigratedInputHash(item.embedding);
+              const existingVec = findChunkVectorStmt.get<{ id: number }>(space.id, inputHash);
+              let vectorId: number;
+              if (existingVec) {
+                vectorId = Number(existingVec.id);
+              } else {
+                const info = insertChunkVectorStmt.run(
+                  space.id,
+                  inputHash,
+                  encodeEmbeddingBlob(item.embedding),
+                  group.embeddedAt || now,
+                );
+                vectorId = Number(info.lastInsertRowid);
+                vectorsMigrated += 1;
+              }
+              upsertSpaceVecRow(db, vecTable, vectorId, item.embedding);
+              vectorIds.push(vectorId);
+            }
+
+            upsertManifestStmt.run(hash, space.id, chunkerFp, group.embeddedAt || now);
+
+            const manifestRow = selectManifestIdStmt.get<{ id: number }>(hash, space.id, chunkerFp);
+            if (!manifestRow) continue;
+
+            const manifestId = Number(manifestRow.id);
+            deleteManifestChunksStmt.run(manifestId);
+            for (let i = 0; i < group.rows.length; i++) {
+              const item = group.rows[i]!;
+              insertManifestChunkStmt.run(manifestId, item.seq, item.pos, item.len, vectorIds[i]!);
+            }
+            manifestsMigrated += 1;
+          }
         }
       }
     }
