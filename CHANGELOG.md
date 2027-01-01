@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [3.5.2] - 2026-12-31
+
 ### Fixes
 
 - Fix catastrophic SQLite temp-sorter and memory blowup in v1 → v2 `migrateToEmbeddingLedger` (`src/embedding/ledger.ts`) and `qmd doctor` vector sampling (`src/cli/qmd.ts`): iterate distinct `content_vectors` hashes and hydrate `content.doc` once per hash instead of joining `content.doc` across every chunk row before sorting (which duplicated multi-MB transcripts thousands of times — 44+ GB on production DBs).
